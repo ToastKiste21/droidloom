@@ -17,6 +17,7 @@ pub const TARGETS: &[&str] = &[
     "droidloom-lmkd-compat",
     "droidloom-classpath-wrapper",
     "netbpfload",
+    "netd@funcs.o",
     "init_second_stage",
     "netd",
     "vold",
@@ -82,6 +83,9 @@ pub fn apex_output(name: &str) -> Option<&'static str> {
         "netbpfload" => Some(
             "soong/.intermediates/packages/modules/Connectivity/bpf/loader/netbpfload/android_x86_64/netbpfload",
         ),
+        "netd@funcs.o" => Some(
+            "soong/.intermediates/packages/modules/Connectivity/bpf/progs/netd@funcs.o/android_common/obj/packages/modules/Connectivity/bpf/progs/netd@funcs.o",
+        ),
         "libservice-connectivity" => Some(
             "soong/.intermediates/packages/modules/Connectivity/service/libservice-connectivity/android_x86_64_shared/libservice-connectivity.so",
         ),
@@ -113,10 +117,6 @@ pub fn apex_output_for_product(name: &str, product: &str) -> Option<PathBuf> {
 }
 const PATCHES: &[(&str, &str)] = &[
     (
-        "build/soong",
-        "android/aosp-patches/0041-soong-analysis-memory-limit.patch",
-    ),
-    (
         "build/make",
         "android/aosp-patches/0017-build-hwui-vulkan-unset.patch",
     ),
@@ -134,31 +134,11 @@ const PATCHES: &[(&str, &str)] = &[
     ),
     (
         "external/angle",
-        "android/aosp-patches/0029-angle-save-program-without-waiting.patch",
-    ),
-    (
-        "external/angle",
-        "android/aosp-patches/0030-angle-qcom-motion-estimation.patch",
-    ),
-    (
-        "external/angle",
         "android/aosp-patches/0031-angle-version-after-blank-lines.patch",
     ),
     (
         "external/angle",
-        "android/aosp-patches/0032-angle-log-validation-errors.patch",
-    ),
-    (
-        "external/angle",
-        "android/aosp-patches/0033-angle-qcom-framebuffer-fetch-noncoherent.patch",
-    ),
-    (
-        "external/angle",
         "android/aosp-patches/0034-angle-keep-every-color-attachment.patch",
-    ),
-    (
-        "external/angle",
-        "android/aosp-patches/0035-angle-motion-vector-scale.patch",
     ),
     (
         "system/connectivity/wificond",
@@ -170,43 +150,19 @@ const PATCHES: &[(&str, &str)] = &[
     ),
     (
         "external/minigbm",
-        "android/aosp-patches/0010-minigbm-dma-heap-images.patch",
+        "android/graphene/minigbm.patch",
     ),
     (
         "packages/modules/Connectivity",
-        "android/aosp-patches/0009-netd-bpf-pid-namespace.patch",
-    ),
-    (
-        "packages/modules/Connectivity",
-        "android/aosp-patches/0001-netbpfload-tolerate-shared-kernel-bpf-ids.patch",
-    ),
-    (
-        "packages/modules/Connectivity",
-        "android/aosp-patches/0003-connectivity-offline-rcu.patch",
+        "android/graphene/connectivity.patch",
     ),
     (
         "system/netd",
-        "android/aosp-patches/0006-netd-cell-kernel-policy.patch",
+        "android/graphene/netd.patch",
     ),
     (
         "hardware/interfaces",
-        "android/aosp-patches/0002-audio-default-only-service.patch",
-    ),
-    (
-        "hardware/interfaces",
-        "android/aosp-patches/0020-keymint-cell-agreement-key.patch",
-    ),
-    (
-        "hardware/interfaces",
-        "android/aosp-patches/0021-keymint-host-socket-channel.patch",
-    ),
-    (
-        "hardware/interfaces",
-        "android/aosp-patches/0039-health-loop-no-wake-alarm.patch",
-    ),
-    (
-        "hardware/interfaces",
-        "android/aosp-patches/0044-health-example-declare-interface.patch",
+        "android/graphene/interfaces.patch",
     ),
     (
         "frameworks/av",
@@ -358,10 +314,6 @@ const PATCHES: &[(&str, &str)] = &[
     ),
     (
         "frameworks/native",
-        "android/surfaceflinger/0033-droidloom-blast-frame-lanes.patch",
-    ),
-    (
-        "frameworks/native",
         "android/surfaceflinger/0034-droidloom-direct-app-features.patch",
     ),
     (
@@ -379,14 +331,6 @@ const PATCHES: &[(&str, &str)] = &[
     (
         "frameworks/native",
         "android/surfaceflinger/0038-droidloom-video-frame-lanes.patch",
-    ),
-    (
-        "frameworks/native",
-        "android/surfaceflinger/0039-droidloom-dequeue-stall-report.patch",
-    ),
-    (
-        "frameworks/native",
-        "android/surfaceflinger/0040-droidloom-lane-start-backlog.patch",
     ),
     (
         "frameworks/native",
@@ -415,10 +359,6 @@ const PATCHES: &[(&str, &str)] = &[
     (
         "frameworks/native",
         "android/surfaceflinger/0047-droidloom-lane-vsync.patch",
-    ),
-    (
-        "frameworks/native",
-        "android/surfaceflinger/0048-droidloom-lane-present-times.patch",
     ),
     (
         "frameworks/native",
@@ -461,28 +401,16 @@ const PATCHES: &[(&str, &str)] = &[
         "android/aosp-patches/0040-installd-ignore-shared-folders.patch",
     ),
     (
+        "frameworks/native",
+        "android/graphene/frame-lanes-off.patch",
+    ),
+    (
+        "frameworks/native",
+        "android/graphene/native-qpr2.patch",
+    ),
+    (
         "",
         "android/init-compat/0001-droidloom-cell-namespace.patch",
-    ),
-    (
-        "external/minigbm",
-        "android/aosp-patches/0007-minigbm-amdgpu-platform.patch",
-    ),
-    (
-        "external/minigbm",
-        "android/aosp-patches/0021-minigbm-vram-images.patch",
-    ),
-    (
-        "external/minigbm",
-        "android/aosp-patches/0043-minigbm-msm-cached-coherent.patch",
-    ),
-    (
-        "external/minigbm",
-        "android/aosp-patches/0045-minigbm-xe-dg2.patch",
-    ),
-    (
-        "external/minigbm",
-        "android/aosp-patches/0046-minigbm-amdgpu-yv12-gfx10-3.patch",
     ),
     (
         "system/vold",
@@ -547,6 +475,14 @@ const PATCHES: &[(&str, &str)] = &[
     (
         "frameworks/base",
         "android/framework/0015-droidloom-host-credential-confirmation.patch",
+    ),
+    (
+        "libnativehelper",
+        "android/graphene/libnativehelper.patch",
+    ),
+    (
+        "frameworks/libs/native_bridge_support",
+        "android/graphene/native-bridge-support.patch",
     ),
 ];
 #[derive(Serialize, Deserialize)]
@@ -835,8 +771,11 @@ fn project_blueprints(p: &mut Projection, source: &Path) -> Result<()> {
 fn bootstrap(source: &Path, out: &Path) -> Result<()> {
     let goroot = source.join("prebuilts/go/linux-x86");
     let generated = out.join("microfactory-main.go");
-    let code = fs::read_to_string(source.join("build/blueprint/microfactory/microfactory.go"))?
-        .replace("package microfactory", "package main")
+    let upstream = fs::read_to_string(source.join("build/blueprint/microfactory/microfactory.go"))?;
+    // Android 17 QPR2 replaced -trimpath with -src-root: Microfactory changes
+    // to the source root and wants package paths relative to it.
+    let relative = upstream.contains("\"src-root\"");
+    let code = upstream.replace("package microfactory", "package main")
         + "\nfunc main() { Main() }\n";
     write(&generated, code)?;
     for (binary, package) in [
@@ -873,10 +812,14 @@ fn bootstrap(source: &Path, out: &Path) -> Result<()> {
         ] {
             command
                 .arg("-pkg-path")
-                .arg(format!("{name}={}", source.join(path).display()));
+                .arg(if relative {
+                    format!("{name}={path}")
+                } else {
+                    format!("{name}={}", source.join(path).display())
+                });
         }
         command
-            .arg("-trimpath")
+            .arg(if relative { "-src-root" } else { "-trimpath" })
             .arg(source)
             .arg("-o")
             .arg(out.join(binary))
@@ -896,6 +839,93 @@ fn preserve_input_manager_layout(original: &str, patched: &str) -> Result<()> {
     }
     Ok(())
 }
+
+/// Projects of a complete checkout that no Droidloom target needs. Reading all
+/// of them takes Soong's analysis past 25 GB of memory.
+const FULL_TREE_OMITTED: &[&str] = &[
+    // Droidloom builds its own vulkan.freedreno from the pinned Mesa.
+    "external/mesa3d/src/freedreno/vulkan",
+    "cts/apps",
+    "cts/backported_fixes",
+    "cts/common",
+    "cts/flags",
+    "cts/helpers",
+    "cts/hostsidetests",
+    "cts/tests",
+    "cts/tools",
+    "cts/libs/deviceutillegacy",
+    "cts/libs/display",
+    "cts/libs/hardware",
+    "cts/libs/helpers",
+    "cts/libs/input",
+    "cts/libs/install",
+    "cts/libs/kernelinfo",
+    "cts/libs/midi",
+    "cts/libs/rollback",
+    "cts/libs/runner",
+    "cts/libs/shim",
+    "cts/libs/testserver",
+    "cts/libs/usb",
+    "cts/libs/view",
+    "cts/libs/vogar-expect",
+    "cts/libs/webkit-shared",
+    "platform_testing",
+    "development",
+    "test/app_compat",
+    "test/catbox",
+    "test/cts-root",
+    "test/dittosuite",
+    "test/mlts",
+    "test/robolectric-extensions",
+    "test/suite_harness",
+    "test/vts",
+    "test/vts-testcase/kernel",
+    "test/vts-testcase/security",
+    "test/vts-testcase/vndk",
+    "test/vts-testcase/hal/neuralnetworks",
+    "test/vts-testcase/hal/thermal",
+    "test/vts-testcase/hal/usb",
+    "test/vts-testcase/hal/treble/platform_version",
+    "tools/netsim",
+    "tools/test",
+    "tools/tradefederation",
+    "system/software_defined_vehicle",
+    "packages/services/Car",
+    "packages/apps/Car",
+    "packages/services/display_safety",
+    "device/google/cuttlefish",
+    "device/google/cuttlefish_vmm",
+    "device/generic/goldfish",
+    "hardware/google/gfxstream",
+    "prebuilts/vndk",
+    "external/opencl",
+    "external/OpenCL-CTS",
+    "external/crosvm",
+    "external/webrtc",
+    "external/linux-kselftest",
+    "trusty/vendor/google/aosp/scripts",
+    "frameworks/hardware/interfaces/automotive/power/aidl/vts",
+    "hardware/interfaces/automotive/audiocontrol/aidl/default/converter/test",
+    "hardware/interfaces/automotive/audiocontrol/aidl/vts",
+    "hardware/interfaces/automotive/remoteaccess/hal/default/test",
+    "hardware/interfaces/automotive/remoteaccess/test_grpc_server/impl",
+    "hardware/interfaces/automotive/remoteaccess/vts",
+    "hardware/interfaces/automotive/vehicle/2.0/utils",
+    "hardware/interfaces/automotive/vehicle/aidl/aidl_test",
+    "hardware/interfaces/automotive/vehicle/2.0/default",
+    "hardware/interfaces/automotive/vehicle/aidl/impl",
+    "hardware/interfaces/automotive/vehicle/vts",
+    "external/android_onboarding",
+    "frameworks/base/core/tests",
+    "frameworks/base/libs/WindowManager/Shell/tests",
+    "frameworks/base/media/tests",
+    "frameworks/base/services/tests",
+    "frameworks/base/services/robotests",
+    "frameworks/base/tools/aapt2/integration-tests",
+    "art/test",
+    "packages/modules/Virtualization/guest/trusty/test_vm",
+    "packages/modules/Virtualization/guest/trusty/test_vm_os",
+];
 
 pub fn build(
     repo: &Path,
@@ -946,12 +976,20 @@ pub fn build_targets(
 ) -> Result<()> {
     let lock = repo.join("android/manifest/m2-sparse-source-lock.json");
     let source_lock = droidloom_source::load_lock(&lock)?;
-    if !source.exists() {
-        droidloom_source::materialize(&lock, &source_lock, source)?;
+    // A complete repo checkout (GrapheneOS) replaces the sparse AOSP closure:
+    // its commits come from the signed manifest, and nothing is missing that
+    // the sparse tree's substitutes below stand in for.
+    let full_tree = source.join(".repo").exists();
+    if full_tree {
+        eprintln!("Building against the complete checkout {}", source.display());
     } else {
-        droidloom_source::reconcile(&lock, &source_lock, source)?;
+        if !source.exists() {
+            droidloom_source::materialize(&lock, &source_lock, source)?;
+        } else {
+            droidloom_source::reconcile(&lock, &source_lock, source)?;
+        }
+        droidloom_source::verify_materialized(&lock, &source_lock, source)?;
     }
-    droidloom_source::verify_materialized(&lock, &source_lock, source)?;
     // Focused audio/framework builds neither rebuild nor record a translator
     // artifact. Keep existing translator development provenance intact.
     let framework_only = targets == ["services", "libinputflinger"]
@@ -1000,8 +1038,10 @@ pub fn build_targets(
         &input_manager_layout,
         &fs::read_to_string(&input_manager_header)?,
     )?;
-    project_blueprints(&mut p, source)?;
-    for relative in [
+    if !full_tree {
+        project_blueprints(&mut p, source)?;
+    }
+    let omitted: &[&str] = &[
         "frameworks/base/tools/aapt2/integration-tests",
         "frameworks/base/core/tests",
         "frameworks/base/media/tests",
@@ -1026,7 +1066,11 @@ pub fn build_targets(
         // wificond's headers need the netlink interceptor's types; its
         // service and APEX are not part of the cell.
         "hardware/interfaces/wifi/netlinkinterceptor/aidl/default",
-    ] {
+    ];
+    for relative in if full_tree { FULL_TREE_OMITTED } else { omitted } {
+        if full_tree && !source.join(relative).is_dir() {
+            return fail(format!("omitted source directory is absent: {relative}"));
+        }
         p.put(&source.join(relative).join(".find-ignore"), b"")?;
     }
     // Mirror current sources on every invocation; deletion is propagated too.
@@ -1184,11 +1228,22 @@ pub fn build_targets(
         &source.join("prebuilts/build-tools/common/framework/turbine.jar"),
         &out.join("host/linux-x86/framework/turbine.jar"),
     )?;
+    // QPR2's Kotlin dependency check matches paths by name and fails when the
+    // output lies outside the source. The builder mounts it there too.
+    let mounted = Path::new("out-droidloom");
+    let ninja_out = if full_tree {
+        if !source.join(mounted).join("soong_ui").is_file() {
+            return fail("the output directory is not mounted at out-droidloom in the source");
+        }
+        mounted
+    } else {
+        out
+    };
     let mut cmd = Command::new(out.join("soong_ui"));
     cmd.current_dir(source)
         .env("SOONG_NINJA", "ninja")
         .env("TOP", source)
-        .env("OUT_DIR", out)
+        .env("OUT_DIR", ninja_out)
         .env("ORIGINAL_PWD", source)
         .env(
             "PATH",
@@ -1202,19 +1257,21 @@ pub fn build_targets(
         .env("CCACHE_DIR", work.join("ccache"))
         .env("CCACHE_TEMPDIR", work.join("ccache-tmp"))
         .env("TARGET_PRODUCT", product)
-        .env("TARGET_RELEASE", "cp2a")
+        .env("TARGET_RELEASE", if full_tree { "cur" } else { "cp2a" })
         .env("TARGET_BUILD_VARIANT", "userdebug")
         .env("JAVA_HOME", source.join("prebuilts/jdk/jdk21/linux-x86"))
         .env("ALLOW_MISSING_DEPENDENCIES", "true")
         .env("SOONG_INCREMENTAL_ANALYSIS", "false")
         // Soong's analysis takes 13 GB when nothing stops it; about half of
         // that is in use.
-        .env("GOMEMLIMIT", "8GiB")
+        .env("GOMEMLIMIT", if full_tree { "18GiB" } else { "8GiB" })
         // Links reuse the LTO backend output of unchanged modules: surfaceflinger
         // relinks in 4 s instead of 30 s. Soong caps the cache at 10 GB.
         .env("USE_THINLTO_CACHE", "true")
         .arg("--make-mode")
         .arg(format!("-j{jobs}"))
+        // Report every failing module of a port at once.
+        .args(std::env::var_os("DROIDLOOM_KEEP_GOING").map(|_| "-k"))
         .args(targets.iter().flat_map(|name| {
             if framework_only {
                 let mut outputs = vec![
@@ -1229,7 +1286,7 @@ pub fn build_targets(
                     host_output(name)
                         .map(PathBuf::from)
                         .or_else(|| apex_output_for_product(name, product))
-                        .map_or_else(|| PathBuf::from(name), |path| out.join(path)),
+                        .map_or_else(|| PathBuf::from(name), |path| ninja_out.join(path)),
                 ]
             }
         }));

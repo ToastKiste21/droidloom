@@ -418,6 +418,7 @@ pub fn assemble_artifacts(
     )?;
     for (name, destination) in [
         ("netbpfload", "compat/classpath-compat/bin/netbpfload"),
+        ("netd@funcs.o", "compat/classpath-compat/bpf/netd@funcs.o"),
         (
             "libnetd_updatable",
             "compat/classpath-compat/lib64/libnetd_updatable.so",
