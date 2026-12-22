@@ -1,5 +1,12 @@
 # Droidloom
 
+> **Unofficial fork: Droidloom on a GrapheneOS base.** This branch replaces the
+> AOSP base images with images built from the GrapheneOS source, so that Google
+> Play can run sandboxed, as an ordinary app. Start at
+> **[graphene/README.md](graphene/README.md)**. Everything below is upstream's
+> README; its installer and package repositories install upstream's Droidloom,
+> not this one. Not affiliated with or endorsed by GrapheneOS or Droidloom.
+
 **Android apps, with Linux in charge.**
 
 Droidloom puts Android 17 apps in real Wayland windows, right next to your Linux

@@ -1,0 +1,29 @@
+# Packs the payload of 4-droidloom.sh; compiles nothing. Use 5-package.sh.
+pkgbase=droidloom
+pkgname=(droidloom-runtime droidloom-image droidloom-base)
+pkgver=0.1.0
+pkgrel=69.1
+arch=(x86_64 aarch64)
+pkgdesc='Android applications in native Wayland windows (unofficial build on a GrapheneOS 2026121600 base)'
+url='https://github.com/ToastKiste21/droidloom'
+license=(GPL-3.0-or-later)
+options=(!strip !debug !lto !purge)
+PKGEXT=.pkg.tar.zst
+COMPRESSZST=(zstd -c -T0 -3 -)
+
+# Upstream also depends on droidloom-gui, which this build does not include.
+package_droidloom-runtime() {
+  depends=("droidloom-image=$pkgver-$pkgrel" glibc gcc-libs mesa libdrm wayland
+    libxkbcommon libpipewire pipewire systemd polkit util-linux e2fsprogs iproute2 nftables iptables android-tools
+    vulkan-icd-loader tar zstd)
+  cp -a --no-preserve=ownership "${PAYLOAD:?}/runtime/." "$pkgdir/"
+}
+package_droidloom-image() {
+  license=(GPL-3.0-or-later LicenseRef-Android LicenseRef-Mesa)
+  depends=("droidloom-base=$pkgver-$pkgrel")
+  cp -a --no-preserve=ownership "${PAYLOAD:?}/image/." "$pkgdir/"
+}
+package_droidloom-base() {
+  license=(GPL-3.0-or-later LicenseRef-Android Apache-2.0)
+  cp -a --no-preserve=ownership "${PAYLOAD:?}/base/." "$pkgdir/"
+}
