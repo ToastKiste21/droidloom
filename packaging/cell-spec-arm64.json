@@ -193,15 +193,11 @@
     },
     {
       "source": "/usr/lib/droidloom/current/compat/removed-app",
-      "target": "/product/app/Browser2"
-    },
-    {
-      "source": "/usr/lib/droidloom/current/compat/removed-app",
       "target": "/product/app/Calendar"
     },
     {
       "source": "/usr/lib/droidloom/current/compat/removed-app",
-      "target": "/product/app/Camera2"
+      "target": "/product/app/Camera"
     },
     {
       "source": "/usr/lib/droidloom/current/compat/removed-app",
@@ -221,11 +217,7 @@
     },
     {
       "source": "/usr/lib/droidloom/current/compat/removed-app",
-      "target": "/product/app/messaging"
-    },
-    {
-      "source": "/usr/lib/droidloom/current/compat/removed-app",
-      "target": "/product/app/QuickSearchBox"
+      "target": "/product/app/Messaging"
     },
     {
       "source": "/usr/lib/droidloom/current/compat/removed-app",

@@ -9,28 +9,28 @@
     "commit": "5bc9a7ce1cd78dd53613bbfd0ebf506e1e4adb0f"
   },
   "aosp_ci_base": {
-    "service": "Android Continuous Integration",
-    "branch": "aosp-android-latest-release",
+    "service": "local GrapheneOS build",
+    "branch": "2026121600",
     "target": "aosp_cf_arm64_only_phone-userdebug",
-    "build_number": "15885347",
-    "build_id": "CP2A.260605.016",
+    "build_number": "2026121600",
+    "build_id": "CP4A.261205.010",
     "android_release": "17",
     "sdk": 37,
-    "security_patch": "2026-06-05",
+    "security_patch": "2026-12-05",
     "cpu_abi": "arm64-v8a",
-    "artifact_page_url": "https://ci.android.com/builds/submitted/15885347/aosp_cf_arm64_only_phone-userdebug/latest/aosp_cf_arm64_only_phone-img-15885347.zip",
-    "artifact_name": "aosp_cf_arm64_only_phone-img-15885347.zip",
-    "artifact_size": 1101172766,
-    "artifact_sha256": "7317b694b6b2db5624f5a50a3fd00b03c7e576f49d1b05fb61d353f26513aabf",
+    "artifact_page_url": "https://grapheneos.org/releases#2026121600",
+    "artifact_name": "grapheneos-2026121600-local.zip",
+    "artifact_size": 0,
+    "artifact_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
     "framework_res": {
       "path": "system/framework/framework-res.apk",
-      "size": 38012749,
-      "sha256": "b5b5756e6d93680f1086417d764d18c9e67c8e884879cb894849bec12f20a9ec"
+      "size": 31535161,
+      "sha256": "14cd7d806160c4ff6fbc628f729bedc98ee50812aaa4b8ee0b1c298d4021a531"
     },
     "partitions": {
-      "system_a": "7f55209f19dcad75f68e86322484b6c63a389d2b9e6a911ecec4515113644327",
-      "system_ext_a": "ae33e66aea99f1381810c640a63d0e6dfc6015d6dad67c736351210ff68beb20",
-      "product_a": "376a439a8ce38d74f0f5993ce679f2cc13059d91f10270abe6da8f6ff7fe7513"
+      "system_a": "a1c5b1f57fe60565c76a3c643100ff82aba54ec0fd576db00e881f2ab5e75796",
+      "system_ext_a": "e2874e9ec58b05485cd695e77ae159dcd7150f1a9dc1a6ac131b8ad520788ff4",
+      "product_a": "14a6c3aa8dcddfcd605d558f5b69386c8ad68adb5e3fa14c5cf42df037819d69"
     },
     "usage": "system, system_ext, and product are reusable base inputs; the Cuttlefish vendor, ODM, kernel, and boot images are inspection-only"
   },
