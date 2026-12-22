@@ -12,17 +12,18 @@ Switch periodic widget update alarms to AlarmManager.ELAPSED_REALTIME so they
 defer while the host is suspended and fire once the device wakes.
 
 diff --git a/services/appwidget/java/com/android/server/appwidget/AppWidgetServiceImpl.java b/services/appwidget/java/com/android/server/appwidget/AppWidgetServiceImpl.java
-index 15f4aa4f1..b91ef1b9e 100644
+index af0080c..59da41c 100644
 --- a/services/appwidget/java/com/android/server/appwidget/AppWidgetServiceImpl.java
 +++ b/services/appwidget/java/com/android/server/appwidget/AppWidgetServiceImpl.java
-@@ -3794,7 +3794,9 @@ class AppWidgetServiceImpl extends IAppWidgetService.Stub implements WidgetBacku
-                 final PendingIntent broadcast = provider.broadcast;
+@@ -3705,8 +3705,10 @@ public class AppWidgetServiceImpl extends IAppWidgetService.Stub
  
-                 Runnable repeatRunnable = () -> {
--                    mAlarmManager.setInexactRepeating(AlarmManager.ELAPSED_REALTIME_WAKEUP,
-+                    // Droidloom: widget periodic updates never wake the host
-+                    // from suspend; they run once the device is awake.
-+                    mAlarmManager.setInexactRepeating(AlarmManager.ELAPSED_REALTIME,
-                             SystemClock.elapsedRealtime() + period, period, broadcast);
-                 };
-                 mAlarmHandler.post(repeatRunnable);
+                 Runnable repeatRunnable =
+                         () -> {
++                            // Droidloom: widget periodic updates never wake the host
++                            // from suspend; they run once the device is awake.
+                             mAlarmManager.setInexactRepeating(
+-                                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
++                                    AlarmManager.ELAPSED_REALTIME,
+                                     SystemClock.elapsedRealtime() + period,
+                                     period,
+                                     broadcast);

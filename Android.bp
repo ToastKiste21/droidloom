@@ -95,6 +95,7 @@ android_app {
 java_library {
     name: "DroidloomSystemUIProbe",
     srcs: [
+        "android/framework/droidloom-systemui/src/com/android/systemui/BiometricCallbacks.java",
         "android/framework/droidloom-systemui/src/com/android/systemui/StatusBarCallbacks.java",
         "android/framework/droidloom-systemui/src/com/android/systemui/Unsupported.java",
         "android/framework/droidloom-systemui/src/com/android/systemui/biometrics/*.java",
@@ -297,7 +298,7 @@ rust_binary {
         "android.hardware.biometrics.fingerprint-V5-rust",
         "android.hardware.gatekeeper-V1-rust",
         "android.hardware.keymaster-V4-rust",
-        "android.hardware.security.keymint-V5-rust",
+        "android.hardware.security.keymint-V6-rust",
         "android.hardware.security.secureclock-V1-rust",
         "android.hardware.security.sharedsecret-V1-rust",
         "libbinder_rs",

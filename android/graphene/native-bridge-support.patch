@@ -1,0 +1,12 @@
+diff --git a/android_api/libc/Android.bp b/android_api/libc/Android.bp
+--- a/android_api/libc/Android.bp
++++ b/android_api/libc/Android.bp
+@@ -53,6 +53,8 @@
+         "bionic/libc/bionic",
+         "bionic/libc/stdio",
+         "bionic/libstdc++/include",
++        // For android_filesystem_config.h, as in bionic/libc/Android.bp.
++        "system/core/libcutils/include",
+     ],
+ 
+     cflags: [

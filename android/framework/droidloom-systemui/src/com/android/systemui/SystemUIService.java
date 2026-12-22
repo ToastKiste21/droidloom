@@ -15,6 +15,7 @@ import java.io.PrintWriter;
 /** The entire resident UI service: a Binder endpoint with no windows or scheduled work. */
 public class SystemUIService extends Service {
     private StatusBarCallbacks callbacks;
+    private BiometricCallbacks biometrics;
     private com.android.systemui.notifications.NotificationBridge notifications;
     private com.android.systemui.media.MediaBridge media;
     private com.android.systemui.clipboard.ClipboardBridge clipboard;
@@ -34,6 +35,8 @@ public class SystemUIService extends Service {
         } catch (RemoteException e) {
             throw e.rethrowFromSystemServer();
         }
+        biometrics = new BiometricCallbacks();
+        biometrics.register();
         clipboard = new com.android.systemui.clipboard.ClipboardBridge(this);
         clipboard.start();
         notifications = new com.android.systemui.notifications.NotificationBridge(this);

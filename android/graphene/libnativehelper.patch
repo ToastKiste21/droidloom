@@ -1,0 +1,38 @@
+diff --git a/Android.bp b/Android.bp
+--- a/Android.bp
++++ b/Android.bp
+@@ -98,6 +98,7 @@
+         "//apex_available:platform",
+         "com.android.art",
+         "com.android.art.debug",
++        "com.android.tethering",
+     ],
+     min_sdk_version: "S", // 31
+ }
+@@ -164,6 +165,26 @@
+     apex_available: [
+         "com.android.art",
+         "com.android.art.debug",
++    ],
++    min_sdk_version: "S", // 31
++}
++
++// Droidloom: the cell's connectivity libraries load without the ART APEX's
++// libnativehelper.so, so they carry its file descriptor calls themselves.
++cc_library_static {
++    name: "droidloom_file_descriptor_jni",
++    defaults: ["libnativehelper_defaults"],
++    cflags: ["-fvisibility=hidden"],
++    srcs: [
++        "JniConstants.c",
++        "file_descriptor_jni.c",
++    ],
++    header_libs: ["jni_platform_headers"],
++    export_include_dirs: ["include"],
++    stl: "none",
++    apex_available: [
++        "//apex_available:platform",
++        "com.android.tethering",
+     ],
+     min_sdk_version: "S", // 31
+ }

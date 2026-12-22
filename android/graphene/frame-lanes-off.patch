@@ -1,0 +1,16 @@
+diff --git a/services/surfaceflinger/DroidloomLayers.cpp b/services/surfaceflinger/DroidloomLayers.cpp
+index 9279036..612aff7 100644
+--- a/services/surfaceflinger/DroidloomLayers.cpp
++++ b/services/surfaceflinger/DroidloomLayers.cpp
+@@ -980,7 +980,10 @@ bool DroidloomLayers::presentFrame(compositionengine::Output& output, uint32_t w
+     }
+     if (exports.empty() || mNextTicket > UINT64_MAX - exports.size()) return fallback("no layers");
+     if (!mDescriptions->assign(exports)) return fallback("colour descriptions exhausted");
+-    const bool frameLanes = (config[0] & kFrameLanes) != 0;
++    // GrapheneOS port: BLASTBufferQueue does not take lanes yet, so offer none.
++    static const bool lanesEnabled =
++            base::GetBoolProperty("persist.vendor.droidloom.frame_lanes", false);
++    const bool frameLanes = lanesEnabled && (config[0] & kFrameLanes) != 0;
+     {
+         // A lane ends with its layer, its format, or on the host.
+         const nsecs_t now = systemTime(SYSTEM_TIME_MONOTONIC);

@@ -1,0 +1,376 @@
+diff --git a/bpf/loader/Android.bp b/bpf/loader/Android.bp
+index bdbd3c4..9309351 100644
+--- a/bpf/loader/Android.bp
++++ b/bpf/loader/Android.bp
+@@ -69,6 +69,7 @@ cc_binary {
+ 
+     defaults: ["bpf_cc_defaults"],
+     cflags: [
++        "-D__ANDROID_APEX__",
+         "-Wformat",
+         "-Wformat-signedness",
+     ],
+@@ -97,7 +98,7 @@ cc_binary {
+         "//apex_available:platform",
+     ],
+     min_sdk_version: "31",
+-    installable: false,
++    installable: true,
+ }
+ 
+ // Versioned netbpfload init rc: init system will process it only on api R/30 S/31 Sv2/32 devices
+diff --git a/bpf/loader/NetBpfLoad.cpp b/bpf/loader/NetBpfLoad.cpp
+index 21c34bc..b92d80b 100644
+--- a/bpf/loader/NetBpfLoad.cpp
++++ b/bpf/loader/NetBpfLoad.cpp
+@@ -116,6 +116,11 @@ static_assert(__ANDROID_API__ == 31, "NetBpfLoad must be compiled for 31/S");
+ static_assert(!minSupportedKernelVer, "NetBpfLoad must not assume min kver");
+ 
+ static unsigned int page_size = static_cast<unsigned int>(getpagesize());
++
++static bool isDroidloomCell() {
++    return getenv("DROIDLOOM_CELL") != nullptr;
++}
++
+ static bool hasKtimeGetBootNs = true;  // required on 5.10+, tested down below for earlier kernels
+ 
+ struct codeSection {
+@@ -396,8 +401,16 @@ static bool prepareLoadProgs(const struct bpf_object* obj, const vector<codeSect
+             continue;
+         }
+ 
+-        if (api_level_full < cs[i].prog_def->min_api_level_full ||
+-            api_level_full >= cs[i].prog_def->max_api_level_full) {
++        // Android 26Q4 does not run on 7.3+ kernels, so the program variants for
++        // them only start at 27Q2. A Droidloom cell runs on whatever kernel its
++        // host has: let it use them early. The older variants end before 7.3,
++        // so there is never more than one candidate per program.
++        const bool droidloomNewKernel = isDroidloomCell() && min_kver >= KVER(7, 3, 0)
++                && cs[i].prog_def->min_api_level_full == 3800 && api_level_full < 3800;
++
++        if (!droidloomNewKernel &&
++            (api_level_full < cs[i].prog_def->min_api_level_full ||
++             api_level_full >= cs[i].prog_def->max_api_level_full)) {
+             ALOGD("skipping prog %s: api %d is outside required range [%d, %d)",
+                   cs[i].prog_def->name(), api_level_full,
+                   cs[i].prog_def->min_api_level_full, cs[i].prog_def->max_api_level_full);
+@@ -710,6 +723,7 @@ static int doLoad(char** argv, char * const envp[]) {
+     libbpf_set_print(libbpfPrint);
+ 
+     const bool runningAsRoot = !getuid();  // true iff U QPR3 or V+
++    const bool droidloomCell = isDroidloomCell();
+ 
+     const int first_api_level = GetIntProperty("ro.board.first_api_level", api_level_full / 100);
+ 
+@@ -994,7 +1008,7 @@ static int doLoad(char** argv, char * const envp[]) {
+         if (!createDir("/sys/fs/bpf/loader")) return 31;
+     }
+ 
+-    if (runningAsRoot) {  // implies U QPR3+ and kernel 4.14+
++    if (runningAsRoot && !droidloomCell) {  // implies U QPR3+ and kernel 4.14+
+         // There should not be any programs or maps yet
+         errno = 0;
+         uint32_t progId = bpfGetNextProgId(0);  // expect 0 with errno == ENOENT
+@@ -1008,10 +1022,14 @@ static int doLoad(char** argv, char * const envp[]) {
+             ALOGE("bpfGetNextMapId(zero) returned %u (errno %d)", mapId, errno);
+             return 33;
+         }
+-    } else if (isAtLeastKernelVersion(4, 14)) {  // implies S through U QPR2
++    } else if (isAtLeastKernelVersion(4, 14)) {
+         // bpfGetNext{Prog,Map}Id require 4.14+
+-        // furthermore since we're not running as root, we're not the initial
+-        // platform bpfloader, so there may already be some maps & programs.
++        // A non-root mainline loader is not the initial platform loader, and a
++        // Droidloom cell shares the kernel BPF ID registry with its host. In
++        // either case there may already be unrelated maps and programs.
++        if (droidloomCell) {
++            ALOGI("Droidloom cell: validating the shared kernel BPF ID registry");
++        }
+         uint32_t mapId = 0;
+         while (true) {
+             errno = 0;
+diff --git a/bpf/netd/Android.bp b/bpf/netd/Android.bp
+index d26b51c..7574fc9 100644
+--- a/bpf/netd/Android.bp
++++ b/bpf/netd/Android.bp
+@@ -36,12 +36,8 @@ filegroup {
+ cc_library {
+     name: "libnetd_updatable",
+     version_script: "libnetd_updatable.map.txt",
+-    stubs: {
+-        versions: [
+-            "1",
+-        ],
+-        symbol_file: "libnetd_updatable.map.txt",
+-    },
++    // Droidloom builds the platform variant too. QPR2 allows a library with
++    // stubs in one APEX only, so netd links this one directly.
+     defaults: ["netd_defaults"],
+     header_libs: [
+         "bpf_connectivity_headers",
+@@ -60,14 +56,10 @@ cc_library {
+         "liblog",
+     ],
+     export_include_dirs: ["include"],
+-    header_abi_checker: {
+-        enabled: true,
+-        symbol_file: "libnetd_updatable.map.txt",
+-    },
+     sanitize: {
+         cfi: true,
+     },
+-    apex_available: ["com.android.tethering"],
++    apex_available: ["//apex_available:platform", "com.android.tethering"],
+     // apex_inherit breaks netd_updatable_unit_test, which isn't in an apex and would thus use 10000
+     min_sdk_version: "31",
+ }
+diff --git a/bpf/netd/BpfHandler.cpp b/bpf/netd/BpfHandler.cpp
+index 1d60fa8..fe0ffd3 100644
+--- a/bpf/netd/BpfHandler.cpp
++++ b/bpf/netd/BpfHandler.cpp
+@@ -20,6 +20,9 @@
+ 
+ #include <linux/bpf.h>
+ #include <inttypes.h>
++#include <stdlib.h>
++#include <sys/syscall.h>
++#include <unistd.h>
+ 
+ #include <android-base/result.h>
+ #include <android-base/unique_fd.h>
+@@ -483,6 +486,41 @@ static void mapLockTest(void) {
+     unique_fd fd9(bpf::mapRetrieveWO(m1));          if (!fd9.ok()) abort();  // grabs exclusive lock
+ }
+ 
++// BPF helpers report TGIDs in the initial PID namespace. Android normally
++// runs there, but a Droidloom cell's getpid() is namespace-local. Ask an
++// unattached, three-instruction BPF program for the same identity used by
++// netd.c's is_netd(); keep its root/TGID checks unchanged.
++static Result<uint32_t> netdBpfPid() {
++    if (getenv("DROIDLOOM_CELL") == nullptr) return static_cast<uint32_t>(getpid());
++
++    const bpf_insn insns[] = {
++        {.code = BPF_JMP | BPF_CALL, .dst_reg = 0, .src_reg = 0, .off = 0,
++         .imm = BPF_FUNC_get_current_pid_tgid},
++        {.code = BPF_ALU64 | BPF_RSH | BPF_K, .dst_reg = BPF_REG_0, .src_reg = 0,
++         .off = 0, .imm = 32},
++        {.code = BPF_JMP | BPF_EXIT, .dst_reg = 0, .src_reg = 0, .off = 0, .imm = 0},
++    };
++    static constexpr char license[] = "Apache 2.0";
++    union bpf_attr load = {};
++    load.prog_type = BPF_PROG_TYPE_SYSCALL;
++    load.prog_flags = BPF_F_SLEEPABLE;
++    load.insn_cnt = sizeof(insns) / sizeof(insns[0]);
++    load.insns = reinterpret_cast<uint64_t>(insns);
++    load.license = reinterpret_cast<uint64_t>(license);
++    unique_fd prog(syscall(__NR_bpf, BPF_PROG_LOAD, &load, sizeof(load)));
++    if (!prog.ok()) return Error(errno) << "Loading netd BPF PID query";
++
++    union bpf_attr run = {};
++    run.test.prog_fd = prog.get();
++    if (syscall(__NR_bpf, BPF_PROG_TEST_RUN, &run, sizeof(run))) {
++        return Error(errno) << "Running netd BPF PID query";
++    }
++    if (!run.test.retval) return Error() << "BPF returned an invalid netd PID";
++    ALOGI("Droidloom netd PID: namespace=%d BPF=%u", getpid(), run.test.retval);
++    return run.test.retval;
++}
++
++
+ Result<void> BpfHandler::initMaps() {
+     // bpfLock() requires bpfGetFdMapId which is only available on 4.14+ kernels.
+     if (bpf::lockingEnabled && isAtLeastKernelVersion(4, 14)) mapLockTest();
+@@ -496,7 +534,9 @@ Result<void> BpfHandler::initMaps() {
+     RETURN_IF_NOT_OK(mCookieTagMap.init(COOKIE_TAG_MAP_PATH));
+ 
+     const uint32_t zero = 0;
+-    const uint32_t my_pid = getpid();
++    auto pid = netdBpfPid();
++    if (!pid.ok()) return pid.error();
++    const uint32_t my_pid = pid.value();
+     RETURN_IF_NOT_OK(mNetdPidMap.writeValue(zero, my_pid, BPF_ANY));
+ 
+     return {};
+diff --git a/bpf/progs/netd.c b/bpf/progs/netd.c
+index ff2696e..8e4c983 100644
+--- a/bpf/progs/netd.c
++++ b/bpf/progs/netd.c
+@@ -191,7 +191,13 @@ DEFINE_BPF_RINGBUF_EXT(test_ringbuf, int, 4 * 1024, AID_ROOT, AID_NETWORK_STACK,
+                         "net_shared", DEFAULT_BPF_PIN_SUBDIR)
+ 
+ function bool isnt_root_netns(const void* const ctx, const struct kver_uint kver) {
+-    return KVER_IS_AT_LEAST(kver, 5, 10) && bpf_get_netns_cookie(ctx) != bpf_get_netns_cookie(NULL);
++    // A Droidloom cell never runs in the kernel's initial network namespace, so
++    // comparing with it would switch off per-app firewalling, accounting and the
++    // socket options. The programs hang on the cell's own cgroup, which holds
++    // no process outside the cell's Android.
++    (void)ctx;
++    (void)kver;
++    return false;
+ }
+ 
+ // tcpAccECN maps/programs need to load only on Android 26Q2+
+diff --git a/service/Android.bp b/service/Android.bp
+index 5f39967..8296d0b 100644
+--- a/service/Android.bp
++++ b/service/Android.bp
+@@ -90,13 +90,15 @@ cc_library_shared {
+     ],
+     static_libs: [
+         "libnet_utils_device_common_bpfutils",
++        "droidloom_file_descriptor_jni",
++        "libnativehelper_compat_libc++",
+     ],
+     shared_libs: [
+         "liblog",
+-        "libnativehelper",
+         "libnet_utils_device_common_bpfjni",
+     ],
+     apex_available: [
++        "//apex_available:platform",
+         "com.android.tethering",
+     ],
+ }
+@@ -144,6 +146,7 @@ cc_library_shared {
+     ],
+     header_libs: [
+         "bpf_connectivity_headers",
++        "jni_platform_headers",
+     ],
+     static_libs: [
+         "libclat",
+@@ -154,18 +157,20 @@ cc_library_shared {
+         "libserviceconnectivityjni",
+         "netd_aidl_interface-lateststable-ndk",
+         "libcommonconnectivityjni",
++        "droidloom_file_descriptor_jni",
++        "libnativehelper_compat_libc++",
+     ],
+     shared_libs: [
+         "libbase",
+         "libcutils",
+         "libnetdutils",
+         "liblog",
+-        "libnativehelper",
+         "libnet_utils_device_common_bpfjni",
+         "libnetworkstats",
+         "libstatssocket", // needed by libstatslog_connectivity_sdk30
+     ],
+     apex_available: [
++        "//apex_available:platform",
+         "com.android.tethering",
+     ],
+ }
+diff --git a/service/jni/com_android_server_connectivity_ClatCoordinator.cpp b/service/jni/com_android_server_connectivity_ClatCoordinator.cpp
+index 423b92b..d5fce78 100644
+--- a/service/jni/com_android_server_connectivity_ClatCoordinator.cpp
++++ b/service/jni/com_android_server_connectivity_ClatCoordinator.cpp
+@@ -26,6 +26,7 @@
+ #include <nativehelper/JNIHelp.h>
+ #include <net/if.h>
+ #include <spawn.h>
++#include <stdlib.h>
+ #include <sys/stat.h>
+ #include <sys/types.h>
+ #include <sys/wait.h>
+@@ -54,6 +55,10 @@ namespace android {
+ 
+ static bool fatal = false;
+ 
++static bool isDroidloomCell() {
++    return getenv("DROIDLOOM_CELL") != nullptr;
++}
++
+ #define ALOGF(s ...) do { ALOGE(s); fatal = true; } while(0)
+ 
+ enum verify { VERIFY_DIR, VERIFY_BIN, VERIFY_PROG, VERIFY_MAP_RO, VERIFY_MAP_RW };
+@@ -71,8 +76,21 @@ static void verifyPerms(const char * const path,
+ 
+     char b[255] = {};
+     int v = lgetxattr(path, "security.selinux", &b, sizeof(b));
+-    if (v < 0) ALOGF("lgetxattr '%s' errno=%d", path, errno);
+-    if (strncmp(ctxt, b, sizeof(b))) ALOGF("context of '%s' is '%s' != '%s'", path, b, ctxt);
++    if (v < 0) {
++        if ((errno == EOPNOTSUPP || errno == ENODATA) && isDroidloomCell()) {
++            ALOGI("Droidloom cell: SELinux xattr absent or unavailable for '%s'; preserving other checks",
++                  path);
++        } else {
++            ALOGF("lgetxattr '%s' errno=%d", path, errno);
++        }
++    } else if (strncmp(ctxt, b, sizeof(b))) {
++        if (isDroidloomCell()) {
++            ALOGI("Droidloom cell: SELinux context '%s' on '%s' differs from Android '%s'; preserving other checks",
++                  b, path, ctxt);
++        } else {
++            ALOGF("context of '%s' is '%s' != '%s'", path, b, ctxt);
++        }
++    }
+ 
+     int fd = -1;
+ 
+diff --git a/service/jni/com_android_server_connectivity_LocalNetEventListener.cpp b/service/jni/com_android_server_connectivity_LocalNetEventListener.cpp
+index 9e1c027..ddb3057 100644
+--- a/service/jni/com_android_server_connectivity_LocalNetEventListener.cpp
++++ b/service/jni/com_android_server_connectivity_LocalNetEventListener.cpp
+@@ -17,9 +17,8 @@
+ #define LOG_TAG "LocalNetEventListenerNative"
+ 
+ #include <android-base/unique_fd.h>
+-#include <android/file_descriptor_jni.h>
+ #include <jni.h>
+-#include <nativehelper/JNIPlatformHelp.h>
++#include <nativehelper/JNIHelp.h>
+ #include <nativehelper/jni_macros.h>
+ #include <nativehelper/scoped_local_ref.h>
+ #include <utils/misc.h>
+@@ -37,7 +36,18 @@ static jobject nativeGetLocalNetAccessRingbufFd(JNIEnv *env, jclass clazz) {
+         ALOGE("Failed to get local net event ring buffer.");
+         return nullptr;
+     }
+-    return jniCreateFileDescriptor(env, fd.release());
++    jclass fileDescriptorClass = env->FindClass("java/io/FileDescriptor");
++    if (fileDescriptorClass == nullptr) return nullptr;
++    jmethodID constructor = env->GetMethodID(fileDescriptorClass, "<init>", "()V");
++    jmethodID setInt = env->GetMethodID(fileDescriptorClass, "setInt$", "(I)V");
++    if (constructor == nullptr || setInt == nullptr) return nullptr;
++
++    jobject fileDescriptor = env->NewObject(fileDescriptorClass, constructor);
++    if (fileDescriptor == nullptr) return nullptr;
++    env->CallVoidMethod(fileDescriptor, setInt, fd.get());
++    if (env->ExceptionCheck()) return nullptr;
++    (void)fd.release();
++    return fileDescriptor;
+ }
+ 
+ static jintArray nativeConsumeAllLocalNetAccessEvents(JNIEnv *env,
+diff --git a/bpf/headers/include/bpf/ElfObject.h b/bpf/headers/include/bpf/ElfObject.h
+--- a/bpf/headers/include/bpf/ElfObject.h
++++ b/bpf/headers/include/bpf/ElfObject.h
+@@ -76,7 +76,8 @@
+                 return self_st.st_dev;
+             }();
+ 
+-            if (st.st_dev != self_dev) {
++            // Droidloom: the cell mounts its own loader over the base image.
++            if (st.st_dev != self_dev && getenv("DROIDLOOM_CELL") == nullptr) {
+                 ALOGE("file %s is on device %llu, while we are on device %llu",
+                       path, (unsigned long long)st.st_dev, (unsigned long long)self_dev);
+                 abort();
+diff --git a/bpf/syscall_wrappers/include/BpfSyscallWrappers.h b/bpf/syscall_wrappers/include/BpfSyscallWrappers.h
+--- a/bpf/syscall_wrappers/include/BpfSyscallWrappers.h
++++ b/bpf/syscall_wrappers/include/BpfSyscallWrappers.h
+@@ -69,7 +69,13 @@
+     // https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/key/af_key.c?h=v7.2-rc7#n185
+     const int pfSocket = socket(AF_KEY, SOCK_RAW | SOCK_CLOEXEC, PF_KEY_V2);
+ 
+-    if (pfSocket < 0) return -errno;
++    if (pfSocket < 0) {
++        const int err = errno;
++        // Droidloom: a host kernel may lack AF_KEY. The cell installs its first
++        // maps before its interface is published, so no reader needs draining.
++        if (err == EAFNOSUPPORT && getenv("DROIDLOOM_CELL") != nullptr) return 0;
++        return -err;
++    }
+ 
+     // When closing socket, synchronize_rcu() gets called in sock_release().
+     // Linux close() always closes, and returns any pending error -> this cannot really fail.

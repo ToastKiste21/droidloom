@@ -1,14 +1,40 @@
+diff --git a/services/Android.bp b/services/Android.bp
+index cac52ce..4994032 100644
+--- a/services/Android.bp
++++ b/services/Android.bp
+@@ -118,6 +118,7 @@ filegroup {
+         ":incremental_aidl",
+         ":services.core-aidl-sources",
+         ":services.core-sources",
++        ":droidloom-window-policy-sources",
+         ":services.core.protolog-inputs",
+         ":services.core.psc-sources",
+         "core/java/com/android/server/am/package-info.java",
+diff --git a/services/core/Android.bp b/services/core/Android.bp
+index 8c43478..a07d409 100644
+--- a/services/core/Android.bp
++++ b/services/core/Android.bp
+@@ -266,6 +266,7 @@ java_library_static {
+         ":android.security.metrics-java-source",
+         ":services.core-aidl-sources",
+         ":services.core-sources",
++        ":droidloom-window-policy-sources",
+         ":services.core-changelogging",
+         ":platform-compat-config",
+         ":platform-compat-overrides",
+diff --git a/services/java/com/android/server/SystemServer.java b/services/java/com/android/server/SystemServer.java
+index 996fc88..08dbcd1 100644
 --- a/services/java/com/android/server/SystemServer.java
 +++ b/services/java/com/android/server/SystemServer.java
-@@ -242,6 +242,7 @@
+@@ -248,6 +248,7 @@ import com.android.server.pm.permission.PermissionMigrationHelper;
+ import com.android.server.pm.permission.PermissionMigrationHelperImpl;
  import com.android.server.pm.verify.domain.DomainVerificationService;
  import com.android.server.policy.AppOpsPolicy;
 +import com.android.server.policy.DroidloomWindowManagerPolicy;
  import com.android.server.policy.PermissionPolicyService;
  import com.android.server.policy.PhoneWindowManager;
  import com.android.server.policy.role.RoleServicePlatformHelperImpl;
- import com.android.server.power.PowerManagerService;
-@@ -1754,7 +1755,10 @@
+@@ -1792,7 +1793,10 @@ public final class SystemServer implements Dumpable {
              // WMS needs sensor service ready
              mSystemServiceManager.startBootPhase(t, SystemService.PHASE_WAIT_FOR_SENSOR_SERVICE);
              wm = WindowManagerService.main(context, inputManager, !mFirstBoot,
@@ -20,23 +46,3 @@
              ServiceManager.addService(Context.WINDOW_SERVICE, wm, /* allowIsolated= */ false,
                      DUMP_FLAG_PRIORITY_CRITICAL | DUMP_FLAG_PRIORITY_HIGH
                              | DUMP_FLAG_PROTO);
---- a/services/core/Android.bp
-+++ b/services/core/Android.bp
-@@ -153,6 +153,7 @@
-         ":services.core-aidl-sources",
-         ":services.core-sources",
-         ":services.core.protologsrc",
-+        ":droidloom-window-policy-sources",
-         ":platform-compat-config",
-         ":platform-compat-overrides",
-         ":display-device-config",
---- a/services/Android.bp
-+++ b/services/Android.bp
-@@ -120,6 +120,7 @@
-         ":services.core-aidl-sources",
-         ":services.core-sources",
-         ":services.core-sources-am-wm",
-+        ":droidloom-window-policy-sources",
-         "core/java/com/android/server/am/package.html",
-         ":services.accessibility-sources",
-         ":services.appprediction-sources",

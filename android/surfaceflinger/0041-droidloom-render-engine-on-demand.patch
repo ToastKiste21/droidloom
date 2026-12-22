@@ -1,20 +1,5 @@
-Subject: [PATCH] Droidloom: RenderEngine on demand
-
-The host shows frames itself: SurfaceFlinger draws only scenes that
-cannot go direct and captures. Its GPU context, shader caches and the
-textures it imported for app buffers stayed resident regardless.
-RenderEngine now starts for the first draw and stops after ten seconds
-without one. Mappings are kept beside it, so an engine started later maps
-the buffers still in use. Shaders are no longer primed at boot.
-
-A scene whose imports are pending no longer composes: the host keeps the
-last scene, as for a coalesced frame, and their completion repaints. A
-rejected import still composes. Each stretch of composition is logged once
-with the reason it began. A scene composes while it moves only after it
-was composed, not before it was first shown.
-
 diff --git a/libs/renderengine/Android.bp b/libs/renderengine/Android.bp
-index ba03b58..e1deea2 100644
+index eb6645f..a95339a 100644
 --- a/libs/renderengine/Android.bp
 +++ b/libs/renderengine/Android.bp
 @@ -66,6 +66,7 @@ filegroup {
@@ -292,10 +277,10 @@ index 0000000..833eb6b
 +
 +} // namespace android::renderengine
 diff --git a/libs/renderengine/include/renderengine/RenderEngine.h b/libs/renderengine/include/renderengine/RenderEngine.h
-index 3dd2faa..833396f 100644
+index 325bf1e..c2146ba 100644
 --- a/libs/renderengine/include/renderengine/RenderEngine.h
 +++ b/libs/renderengine/include/renderengine/RenderEngine.h
-@@ -30,6 +30,7 @@
+@@ -32,6 +32,7 @@
  #include <ui/GraphicTypes.h>
  #include <ui/Transform.h>
  
@@ -303,7 +288,7 @@ index 3dd2faa..833396f 100644
  #include <future>
  #include <memory>
  
-@@ -103,6 +104,8 @@ namespace threaded {
+@@ -113,6 +114,8 @@ namespace threaded {
  class RenderEngineThreaded;
  }
  
@@ -312,8 +297,8 @@ index 3dd2faa..833396f 100644
  namespace impl {
  class RenderEngine;
  class ExternalTexture;
-@@ -174,6 +177,11 @@ public:
- 
+@@ -197,6 +200,11 @@ public:
+     // deferred to a background thread (e.g. GL + threaded).
      static std::unique_ptr<RenderEngine> create(const RenderEngineCreationArgs& args);
  
 +    // Droidloom: a RenderEngine that starts its GPU context for the first
@@ -321,10 +306,10 @@ index 3dd2faa..833396f 100644
 +    static std::unique_ptr<RenderEngine> createOnDemand(const RenderEngineCreationArgs& args,
 +                                                        std::chrono::nanoseconds idle);
 +
-     // Check if the device supports the given GraphicsApi.
-     //
-     // If called for GraphicsApi::VK then underlying (unprotected) VK resources will be preserved
-@@ -332,6 +340,7 @@ protected:
+     virtual ~RenderEngine() = 0;
+ 
+     // ----- BEGIN DEPRECATED INTERFACE -----
+@@ -350,6 +358,7 @@ protected:
  
      friend class impl::ExternalTexture;
      friend class threaded::RenderEngineThreaded;
@@ -403,18 +388,16 @@ index e7d3e1e..9df5109 100644
      std::vector<uint64_t> mScene;
      // Shape of the last scene the host could not place, composed until it changes.
 diff --git a/services/surfaceflinger/SurfaceFlinger.cpp b/services/surfaceflinger/SurfaceFlinger.cpp
-index d12dc33..52b3d5f 100644
+index f1fa4b1..26132d3 100644
 --- a/services/surfaceflinger/SurfaceFlinger.cpp
 +++ b/services/surfaceflinger/SurfaceFlinger.cpp
-@@ -977,7 +977,10 @@ void SurfaceFlinger::init() FTL_FAKE_GUARD(kMainThreadContext) {
-                                            ? renderengine::RenderEngine::ContextPriority::Realtime
-                                            : renderengine::RenderEngine::ContextPriority::Medium);
-     chooseRenderEngineType(builder);
--    mRenderEngine = renderengine::RenderEngine::create(builder.build());
-+    // Droidloom: the host shows frames itself, and SF draws only what cannot
-+    // go direct and captures; its GPU context runs only while it does.
-+    mRenderEngine = renderengine::RenderEngine::createOnDemand(builder.build(),
-+                                                               std::chrono::seconds(10));
+@@ -1080,7 +1080,8 @@ void SurfaceFlinger::init() FTL_FAKE_GUARD(kMainThreadContext) {
+         const auto creationArgs = builder.build();
+         mGraphiteEnabled =
+                 creationArgs.skiaBackend == renderengine::RenderEngine::SkiaBackend::Graphite;
+-        mRenderEngine = renderengine::RenderEngine::create(creationArgs);
++        mRenderEngine = renderengine::RenderEngine::createOnDemand(creationArgs,
++                                                                   std::chrono::seconds(10));
+     }
      mCompositionEngine->setRenderEngine(mRenderEngine.get());
      mOffloadedCompositionEngine->setRenderEngine(mRenderEngine.get());
-     mMaxRenderTargetSize =

@@ -1,0 +1,1323 @@
+diff --git a/Android.bp b/Android.bp
+index 8c68088..f95d1f3 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -39,6 +39,7 @@ filegroup {
+         "amdgpu.c",
+         "backend_mock.c",
+         "dma_heap.c",
++        "dri.c",
+         "drv.c",
+         "drv_array_helpers.c",
+         "drv_helpers.c",
+@@ -62,6 +63,7 @@ filegroup {
+         "cros_gralloc/cros_gralloc_buffer.cc",
+         "cros_gralloc/cros_gralloc_driver.cc",
+         "cros_gralloc/cros_gralloc_helpers.cc",
++        "vram_images.c",
+     ],
+ }
+ 
+@@ -71,10 +73,18 @@ filegroup {
+ }
+ 
+ generic_cflags = ["-DHAS_DMABUF_SYSTEM_HEAP"]
++amd_cflags = [
++    "-DDRV_AMDGPU",
++    "-DDRI_DRIVER_DIR=/vendor/lib64/dri",
++    "-DDROIDLOOM_MESA_PIPE_DRI_FORMATS",
++    "-DHAS_DMABUF_SYSTEM_HEAP",
++]
+ intel_cflags = [
+     "-DDRV_I915",
+     "-DDRV_XE",
+ ]
++droidloom_x86_cflags = amd_cflags + intel_cflags
++
+ meson_cflags = ["-DDRV_MESON"]
+ msm_cflags = [
+     "-DDRV_MSM",
+@@ -89,6 +99,11 @@ mediatek_cflags = [
+ 
+ cc_defaults {
+     name: "minigbm_defaults",
++    include_dirs: [
++        "external/libdrm/amdgpu",
++        "vendor/droidloom/mesa3d/include",
++        "vendor/droidloom/mesa3d/src",
++    ],
+ 
+     cflags: [
+         "-D_FILE_OFFSET_BITS=64",
+@@ -101,6 +116,8 @@ cc_defaults {
+         "-Wsign-compare",
+     ] + select(soong_config_variable("minigbm", "platform"), {
+         "generic": generic_cflags,
++        "amd": amd_cflags,
++        "droidloom_x86": droidloom_x86_cflags,
+         "intel": intel_cflags,
+         "meson": meson_cflags,
+         "msm": msm_cflags,
+@@ -135,6 +152,7 @@ cc_defaults {
+         "libnativebase_headers",
+         "libsystem_headers",
+         "minigbm_headers",
++        "vulkan_headers",
+     ],
+ 
+     static_libs: ["libarect"],
+@@ -144,6 +162,7 @@ cc_defaults {
+     shared_libs: [
+         "libbinder_ndk",
+         "libcutils",
++        "libdl",
+         "libdmabufheap",
+         "libdrm",
+         "libgralloctypes",
+@@ -197,6 +216,7 @@ cc_library {
+             shared_libs: [
+                 "libbinder_ndk",
+                 "libcutils",
++                "libdl",
+                 "liblog",
+             ],
+             static_libs: [
+diff --git a/amdgpu.c b/amdgpu.c
+index be84519..4d16ac9 100644
+--- a/amdgpu.c
++++ b/amdgpu.c
+@@ -28,6 +28,9 @@
+ #define DRI_PATH STRINGIZE(DRI_DRIVER_DIR/radeonsi_dri.so)
+ // clang-format on
+ 
++/* The first Navi revision that is GFX10.3 (Sienna Cichlid), as Mesa's addrlib has it. */
++#define GFX10_3_FIRST_REV 0x28
++
+ #define TILE_TYPE_LINEAR 0
+ /* We decide a modifier and then use DRI to manage allocation */
+ #define TILE_TYPE_DRI_MODIFIER 1
+@@ -365,6 +368,7 @@ static int amdgpu_init(struct driver *drv)
+ 	drmVersionPtr drm_version;
+ 	struct format_metadata metadata;
+ 	uint64_t use_flags = BO_USE_RENDER_MASK;
++	int ret;
+ 
+ 	priv = calloc(1, sizeof(struct amdgpu_priv));
+ 	if (!priv)
+@@ -381,7 +385,9 @@ static int amdgpu_init(struct driver *drv)
+ 
+ 	drv->priv = priv;
+ 
+-	if (query_dev_info(drv_get_fd(drv), &priv->dev_info)) {
++	ret = query_dev_info(drv_get_fd(drv), &priv->dev_info);
++	if (ret) {
++		drv_loge("AMDGPU_INFO_DEV_INFO failed: %d (%s)\n", ret, strerror(errno));
+ 		free(priv);
+ 		drv->priv = NULL;
+ 		return -ENODEV;
+@@ -389,9 +395,8 @@ static int amdgpu_init(struct driver *drv)
+ 
+ 	priv->dri = dri_init(drv, DRI_PATH, "radeonsi");
+ 	if (!priv->dri) {
+-		free(priv);
+-		drv->priv = NULL;
+-		return -ENODEV;
++		drv_loge("radeonsi DRI initialization failed from %s\n", DRI_PATH);
++		drv_logi("using native linear AMD GEM allocations without legacy DRI\n");
+ 	}
+ 
+ 	/* Continue on failure, as we can still succesfully map things without SDMA. */
+@@ -444,6 +449,15 @@ static int amdgpu_init(struct driver *drv)
+ 				   BO_USE_HW_VIDEO_ENCODER | BO_USE_GPU_DATA_BUFFER |
+ 				   BO_USE_SENSOR_DIRECT_DATA);
+ 
++	/*
++	 * Mesa's Android dril target does not implement the legacy image-allocation
++	 * DRI ABI consumed below. Droidloom can still use minigbm's native AMD GEM
++	 * path with linear DMA-BUFs; all combinations registered above resolve to
++	 * TILE_TYPE_LINEAR and therefore never call through the absent DRI object.
++	 */
++	if (!priv->dri)
++		return 0;
++
+ 	/*
+ 	 * The following formats will be allocated by the DRI backend and may be potentially tiled.
+ 	 * Since format modifier support hasn't been implemented fully yet, it's not
+@@ -514,7 +528,8 @@ static void amdgpu_close(struct driver *drv)
+ 	struct amdgpu_priv *priv = drv->priv;
+ 
+ 	sdma_finish(priv, drv_get_fd(drv));
+-	dri_close(priv->dri);
++	if (priv->dri)
++		dri_close(priv->dri);
+ 	free(priv);
+ 
+ 	drv->priv = NULL;
+@@ -551,23 +566,20 @@ static int amdgpu_create_bo_linear(struct bo *bo, uint32_t width, uint32_t heigh
+ 		stride = ALIGN(stride, stride_align);
+ 
+ 		/* Android YV12 requires the UV stride to be half of the Y
+-		 * stride.  Before GFX10, we can double the alignment for the
+-		 * Y stride, which makes sure the UV stride is still aligned
+-		 * to 256 bytes after halving.
++		 * stride.  Doubling the alignment for the Y stride makes sure
++		 * the UV stride is still aligned to 256 bytes after halving.
+ 		 *
+-		 * GFX10+ additionally requires the stride to be as small as
+-		 * possible.  It is impossible to support the format in some
+-		 * cases.  Instead, we force DRM_FORMAT_YVU420 and knowingly
+-		 * vioate Android YV12 stride requirement.  This is done
+-		 * because
+-		 *
+-		 *  - we would like to know what breaks, and
+-		 *  - when used as a classic resource by virglrenderer, the
+-		 *    requirement hopefully does not matter
++		 * GFX10 (Navi 1x) alone cannot sample a linear image whose
++		 * stride is wider than the smallest one; GFX10.3 and newer take
++		 * any aligned stride, as Mesa does.  Only GFX10 keeps the
++		 * fallback to DRM_FORMAT_YVU420, knowingly violating Android's
++		 * YV12 layout where it has no other way.
+ 		 */
+ 		bool double_align = format == DRM_FORMAT_YVU420_ANDROID;
+-		if (double_align && priv->dev_info.family >= AMDGPU_FAMILY_NV &&
+-		    (use_flags & BO_USE_GPU_HW) && ((stride / stride_align) & 1)) {
++		bool gfx10_1 = priv->dev_info.family == AMDGPU_FAMILY_NV &&
++			       priv->dev_info.external_rev < GFX10_3_FIRST_REV;
++		if (double_align && gfx10_1 && (use_flags & BO_USE_GPU_HW) &&
++		    ((stride / stride_align) & 1)) {
+ 			drv_loge("allocating %dx%d YV12 bo (usage 0x%" PRIx64 ") with bad strides",
+ 				 width, height, use_flags);
+ 			format = DRM_FORMAT_YVU420;
+@@ -662,6 +674,9 @@ static int amdgpu_create_bo_with_modifiers(struct bo *bo, uint32_t width, uint32
+ 	if (only_use_linear)
+ 		return amdgpu_create_bo_linear(bo, width, height, format, BO_USE_SCANOUT);
+ 
++	if (!priv->dri)
++		return -ENOTSUP;
++
+ 	return dri_bo_create_with_modifiers(priv->dri, bo, width, height, format, 0, modifiers,
+ 					    count);
+ }
+@@ -679,6 +694,12 @@ static int amdgpu_import_bo(struct bo *bo, struct drv_import_fd_data *data)
+ 		dri_tiling = combo->metadata.tiling != TILE_TYPE_LINEAR;
+ 	}
+ 
++	if (!priv->dri) {
++		/* Preserve explicit modifier metadata while PRIME imports the GEM object;
++		 * Mesa's Android EGL path consumes the modifier independently. */
++		bo->meta.num_planes = drv_num_planes_from_format(data->format);
++		return drv_prime_bo_import(bo, data);
++	}
+ 	bo->meta.num_planes =
+ 	    dri_num_planes_from_modifier(priv->dri, data->format, data->format_modifier);
+ 
+@@ -848,6 +869,8 @@ static size_t amdgpu_num_planes_from_modifier(struct driver *drv, uint32_t forma
+ 					      uint64_t modifier)
+ {
+ 	struct amdgpu_priv *priv = drv->priv;
++	if (!priv->dri)
++		return drv_num_planes_from_format(format);
+ 	return dri_num_planes_from_modifier(priv->dri, format, modifier);
+ }
+ 
+diff --git a/cros_gralloc/cros_gralloc_driver.cc b/cros_gralloc/cros_gralloc_driver.cc
+index a483fa6..e8c8e7d 100644
+--- a/cros_gralloc/cros_gralloc_driver.cc
++++ b/cros_gralloc/cros_gralloc_driver.cc
+@@ -19,6 +19,7 @@
+ #include "../drv_helpers.h"
+ #include "../drv_priv.h"
+ #include "../util.h"
++#include "../vram_images.h"
+ #include "cros_gralloc_buffer_metadata.h"
+ 
+ // Constants taken from pipe_loader_drm.c in Mesa
+@@ -120,6 +121,25 @@ static struct driver *init_try_node(int idx, char const *str)
+ 
+ static struct driver *init_try_nodes()
+ {
++	// Explicitly selected by the enclosing cell after validating its GPU and
++	// DMA-heap sharing path. Never silently replace a native DRM allocator.
++	const char *allocator = drv_get_os_option("vendor.minigbm.allocator");
++	if (allocator && !strcmp(allocator, "dma_heap_images")) {
++		int fd = open("/dev/dma_heap/system", O_RDWR | O_CLOEXEC);
++		if (fd < 0)
++			return nullptr;
++		struct driver *drv = drv_create(fd, &backend_dma_heap_images);
++		if (!drv)
++			close(fd);
++		else
++			ALOGI("Using explicit linear DMA-heap image allocator");
++		// Also selected by the cell: its Vulkan driver hands out VRAM in
++		// layouts the enclosing compositor imports.
++		const char *vram = drv_get_os_option("vendor.minigbm.vram");
++		if (drv && vram && !strcmp(vram, "vulkan"))
++			dma_heap_image_vram = vram_image_create;
++		return drv;
++	}
+ 	/*
+ 	 * Create a driver from render nodes first, then try card
+ 	 * nodes.
+@@ -235,6 +255,16 @@ bool cros_gralloc_driver::is_supported(const struct cros_gralloc_buffer_descript
+ 	if (!get_resolved_format_and_use_flags(descriptor, &resolved_format, &resolved_use_flags))
+ 		return false;
+ 
++	if (!strcmp(drv_get_name(drv_.get()), "dma_heap_images")) {
++		// Match allocation's dimension/size checks without allocating memory.
++		struct bo *test = drv_bo_create(drv_.get(), descriptor->width, descriptor->height,
++			resolved_format, resolved_use_flags | BO_USE_TEST_ALLOC);
++		if (!test)
++			return false;
++		drv_bo_destroy(test);
++		return true;
++	}
++
+ 	// Allow blob buffers to go beyond the limit.
+ 	if (descriptor->droid_format == HAL_PIXEL_FORMAT_BLOB)
+ 		return true;
+diff --git a/dma_heap.c b/dma_heap.c
+index b3f9395..08b01e1 100644
+--- a/dma_heap.c
++++ b/dma_heap.c
+@@ -11,6 +11,7 @@
+ #include <stdio.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
++#include <sys/stat.h>
+ #include <unistd.h>
+ 
+ #include "drv_helpers.h"
+@@ -18,6 +19,7 @@
+ #include "external/dma-buf.h"
+ #include "external/dma-heap.h"
+ #include "util.h"
++#include "vram_images.h"
+ 
+ /* blob format only */
+ static const uint32_t dma_heap_blob_format = DRM_FORMAT_R8;
+@@ -167,3 +169,172 @@ const struct backend backend_dma_heap = {
+ 	.bo_flush = dma_heap_bo_flush,
+ 	.resolve_format_and_use_flags = drv_resolve_format_and_use_flags_helper,
+ };
++
++/* Opt-in image allocator for renderers importing standard linear DMA-BUFs.
++ * Keep the existing blob backend unchanged for its native sub-driver users.
++ * BO_USE_SCANOUT here means Android HWC composition, not physical scanout:
++ * the enclosing compositor allocates its own presentation targets.
++ */
++static const uint32_t dma_heap_image_formats[] = {
++	DRM_FORMAT_ABGR8888, DRM_FORMAT_XBGR8888,
++	DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888,
++	DRM_FORMAT_RGB565, DRM_FORMAT_ABGR2101010, DRM_FORMAT_ABGR16161616F,
++	DRM_FORMAT_R8, DRM_FORMAT_NV12, DRM_FORMAT_NV21,
++	DRM_FORMAT_YVU420, DRM_FORMAT_YVU420_ANDROID, DRM_FORMAT_P010,
++};
++
++static const uint64_t dma_heap_image_use_flags =
++    BO_USE_LINEAR | BO_USE_SW_MASK | BO_USE_RENDERING | BO_USE_TEXTURE |
++    BO_USE_SCANOUT | BO_USE_CAMERA_READ | BO_USE_CAMERA_WRITE |
++    BO_USE_HW_VIDEO_DECODER | BO_USE_HW_VIDEO_ENCODER | BO_USE_RENDERSCRIPT |
++    BO_USE_GPU_DATA_BUFFER | BO_USE_SENSOR_DIRECT_DATA;
++
++#define DMA_HEAP_MAX_IMAGE_DIMENSION 16384u
++#define DMA_HEAP_MAX_ALLOCATION (1u << 30)
++
++/* A GPU draws or samples these, the enclosing compositor shows them, and
++ * nobody maps them: they may lie in VRAM in a layout of the GPU's own.
++ */
++static const uint64_t dma_heap_vram_use_flags =
++    BO_USE_RENDERING | BO_USE_TEXTURE | BO_USE_SCANOUT;
++
++vram_image_allocator dma_heap_image_vram;
++
++static bool image_is_supported(const struct bo *bo)
++{
++	bool format_found = false;
++	for (size_t i = 0; i < ARRAY_SIZE(dma_heap_image_formats); i++)
++		format_found |= bo->meta.format == dma_heap_image_formats[i];
++	if (!format_found || !bo->meta.width || !bo->meta.height ||
++	    (bo->meta.use_flags & ~dma_heap_image_use_flags))
++		return false;
++	if (bo->meta.format == DRM_FORMAT_R8 && bo->meta.height == 1)
++		return bo->meta.width <= DMA_HEAP_MAX_ALLOCATION;
++	return bo->meta.width <= DMA_HEAP_MAX_IMAGE_DIMENSION &&
++	       bo->meta.height <= DMA_HEAP_MAX_IMAGE_DIMENSION;
++}
++
++static int dma_heap_image_compute_metadata(struct bo *bo, uint32_t width, uint32_t height,
++					   uint32_t format, uint64_t use_flags,
++					   const uint64_t *modifiers, uint32_t count)
++{
++	if (!image_is_supported(bo) ||
++	    (count && !drv_has_modifier(modifiers, count, DRM_FORMAT_MOD_LINEAR)))
++		return -EINVAL;
++	/* The dimension bounds make all layout-helper arithmetic fit uint32_t.
++	 * Every plane must meet the strictest importer's linear pitch alignment:
++	 * 128 bytes, NVIDIA's. Planar 4:2:0 halves the luma stride, so align luma
++	 * to 256. This also keeps Android YV12's ALIGN(luma_stride / 2, 16) rule.
++	 */
++	uint32_t alignment = format == DRM_FORMAT_YVU420 ||
++			     format == DRM_FORMAT_YVU420_ANDROID ? 256 : 128;
++	uint32_t stride = ALIGN(drv_stride_from_format(format, width, 0), alignment);
++	if ((uint64_t)stride * height > DMA_HEAP_MAX_ALLOCATION)
++		return -EINVAL;
++	int ret = drv_bo_from_format(bo, stride,
++				     format == DRM_FORMAT_YVU420_ANDROID ? 16 : 1,
++				     height, format);
++	if (ret || !bo->meta.total_size || bo->meta.total_size > DMA_HEAP_MAX_ALLOCATION)
++		return -EINVAL;
++	bo->meta.format_modifier = DRM_FORMAT_MOD_LINEAR;
++	return 0;
++}
++
++static int dma_heap_image_create_from_metadata(struct bo *bo)
++{
++	struct vram_image image;
++
++	if (dma_heap_image_vram && !(bo->meta.use_flags & ~dma_heap_vram_use_flags) &&
++	    (bo->meta.use_flags & (BO_USE_RENDERING | BO_USE_TEXTURE)) &&
++	    !dma_heap_image_vram(bo->meta.format, bo->meta.width, bo->meta.height,
++				 DMA_HEAP_MAX_ALLOCATION, &image)) {
++		bo->handle.fd = image.fd;
++		bo->meta.format_modifier = image.modifier;
++		bo->meta.strides[0] = image.stride;
++		bo->meta.offsets[0] = image.offset;
++		bo->meta.sizes[0] = image.size - image.offset;
++		bo->meta.total_size = image.size;
++		return 0;
++	}
++	return dma_heap_bo_create_from_metadata(bo);
++}
++
++static void *dma_heap_image_map(struct bo *bo, struct vma *vma, uint32_t map_flags)
++{
++	/* A layout of the GPU's own is no rows of pixels. */
++	if (bo->meta.format_modifier != DRM_FORMAT_MOD_LINEAR) {
++		errno = EINVAL;
++		return MAP_FAILED;
++	}
++	return dma_heap_bo_map(bo, vma, map_flags);
++}
++
++static int dma_heap_image_import(struct bo *bo, struct drv_import_fd_data *data)
++{
++	if (!image_is_supported(bo) || data->offsets[0] != 0)
++		return -EINVAL;
++	if (data->format_modifier != DRM_FORMAT_MOD_LINEAR) {
++		/* In VRAM, laid out by the GPU: one plane, its size the GPU's. */
++		off_t size = lseek(data->fds[0], 0, SEEK_END);
++		if (bo->meta.num_planes != 1 || (bo->meta.use_flags & ~dma_heap_vram_use_flags) ||
++		    size <= 0 || size > DMA_HEAP_MAX_ALLOCATION)
++			return -EINVAL;
++		lseek(data->fds[0], 0, SEEK_SET);
++		int vram = fcntl(data->fds[0], F_DUPFD_CLOEXEC, 0);
++		if (vram < 0)
++			return -errno;
++		bo->handle.fd = vram;
++		return 0;
++	}
++	struct stat first;
++	if (fstat(data->fds[0], &first))
++		return -errno;
++	off_t length = lseek(data->fds[0], 0, SEEK_END);
++	if (length <= 0 || length > DMA_HEAP_MAX_ALLOCATION)
++		return -EINVAL;
++	lseek(data->fds[0], 0, SEEK_SET);
++	for (size_t p = 0; p < bo->meta.num_planes; p++) {
++		struct stat current;
++		if (fstat(data->fds[p], &current))
++			return -errno;
++		/* One shared allocation, with non-overlapping planes. A handle's
++		 * plane descriptors may be dup()s of the same DMA-BUF.
++		 */
++		if (current.st_dev != first.st_dev || current.st_ino != first.st_ino ||
++		    data->strides[p] < drv_stride_from_format(data->format, data->width, p) ||
++		    (uint64_t)data->strides[p] * data->height > DMA_HEAP_MAX_ALLOCATION)
++			return -EINVAL;
++		uint64_t end = (uint64_t)data->offsets[p] +
++		    drv_size_from_format(data->format, data->strides[p], data->height, p);
++		uint64_t limit = p + 1 < bo->meta.num_planes ? data->offsets[p + 1] : length;
++		if (end > limit || limit > (uint64_t)length)
++			return -EINVAL;
++	}
++	int fd = fcntl(data->fds[0], F_DUPFD_CLOEXEC, 0);
++	if (fd < 0)
++		return -errno;
++	bo->handle.fd = fd;
++	return 0;
++}
++
++static int dma_heap_images_init(struct driver *drv)
++{
++	drv_add_combinations(drv, dma_heap_image_formats, ARRAY_SIZE(dma_heap_image_formats),
++			     &LINEAR_METADATA, dma_heap_image_use_flags);
++	return 0;
++}
++
++const struct backend backend_dma_heap_images = {
++	.name = "dma_heap_images",
++	.init = dma_heap_images_init,
++	.bo_compute_metadata = dma_heap_image_compute_metadata,
++	.bo_create_from_metadata = dma_heap_image_create_from_metadata,
++	.bo_destroy = dma_heap_bo_destroy,
++	.bo_import = dma_heap_image_import,
++	.bo_export = dma_heap_bo_export,
++	.bo_map = dma_heap_image_map,
++	.bo_unmap = drv_bo_munmap,
++	.bo_invalidate = dma_heap_bo_invalidate,
++	.bo_flush = dma_heap_bo_flush,
++	.resolve_format_and_use_flags = drv_resolve_format_and_use_flags_helper,
++};
+diff --git a/dri.c b/dri.c
+index 28e4b85..0402867 100644
+--- a/dri.c
++++ b/dri.c
+@@ -27,6 +27,23 @@
+ #include "GL/internal/dri_interface.h"
+ #undef GL_GLEXT_LEGACY
+ 
++#ifdef DROIDLOOM_MESA_PIPE_DRI_FORMATS
++#undef DIV_ROUND_UP
++#include "util/format/u_formats.h"
++#define __DRI_IMAGE_FORMAT_R8 PIPE_FORMAT_R8_UNORM
++#define __DRI_IMAGE_FORMAT_GR88 PIPE_FORMAT_R8G8_UNORM
++#define __DRI_IMAGE_FORMAT_RGB565 PIPE_FORMAT_B5G6R5_UNORM
++#define __DRI_IMAGE_FORMAT_XRGB8888 PIPE_FORMAT_B8G8R8X8_UNORM
++#define __DRI_IMAGE_FORMAT_ARGB8888 PIPE_FORMAT_B8G8R8A8_UNORM
++#define __DRI_IMAGE_FORMAT_XBGR8888 PIPE_FORMAT_R8G8B8X8_UNORM
++#define __DRI_IMAGE_FORMAT_ABGR8888 PIPE_FORMAT_R8G8B8A8_UNORM
++#define __DRI_IMAGE_FORMAT_XRGB2101010 PIPE_FORMAT_B10G10R10X2_UNORM
++#define __DRI_IMAGE_FORMAT_XBGR2101010 PIPE_FORMAT_R10G10B10X2_UNORM
++#define __DRI_IMAGE_FORMAT_ARGB2101010 PIPE_FORMAT_B10G10R10A2_UNORM
++#define __DRI_IMAGE_FORMAT_ABGR2101010 PIPE_FORMAT_R10G10B10A2_UNORM
++#define __DRI_IMAGE_FORMAT_ABGR16161616F PIPE_FORMAT_R16G16B16A16_FLOAT
++#endif
++
+ struct dri_driver {
+ 	int fd;
+ 	void *driver_handle;
+@@ -192,54 +209,76 @@ struct dri_driver *dri_init(struct driver *drv, const char *dri_so_path, const c
+ 		return NULL;
+ 
+ 	char *node_name = drmGetRenderDeviceNameFromFd(drv_get_fd(drv));
+-	if (!node_name)
++	if (!node_name) {
++		drv_loge("DRI could not resolve the render node from fd %d\n", drv_get_fd(drv));
+ 		goto free_dri;
++	}
+ 
+ 	dri->fd = open(node_name, O_RDWR);
++	if (dri->fd < 0)
++		drv_loge("DRI could not open %s: %s\n", node_name, strerror(errno));
+ 	free(node_name);
+ 	if (dri->fd < 0)
+ 		goto free_dri;
+ 
+ 	dri->driver_handle = dri_dlopen(dri_so_path);
+-	if (!dri->driver_handle)
++	if (!dri->driver_handle) {
++		drv_loge("DRI could not load %s: %s\n", dri_so_path, dlerror());
+ 		goto close_dri_fd;
++	}
+ 
+ 	snprintf(fname, sizeof(fname), __DRI_DRIVER_GET_EXTENSIONS "_%s", driver_suffix);
+ 	get_extensions = dlsym(dri->driver_handle, fname);
+-	if (!get_extensions)
++	if (!get_extensions) {
++		drv_loge("DRI could not resolve %s from %s: %s\n", fname, dri_so_path, dlerror());
+ 		goto free_handle;
++	}
+ 
+ 	dri->extensions = get_extensions();
+-	if (!dri->extensions)
++	if (!dri->extensions) {
++		drv_loge("DRI driver %s returned no extensions\n", driver_suffix);
+ 		goto free_handle;
++	}
+ 
+ 	if (!lookup_extension(dri->extensions, __DRI_CORE, 2,
+-			      (const __DRIextension **)&dri->core_extension))
++			      (const __DRIextension **)&dri->core_extension)) {
++		drv_loge("DRI driver %s has no compatible core extension\n", driver_suffix);
+ 		goto free_handle;
++	}
+ 
+ 	/* Version 4 for createNewScreen2 */
+ 	if (!lookup_extension(dri->extensions, __DRI_DRI2, 4,
+-			      (const __DRIextension **)&dri->dri2_extension))
++			      (const __DRIextension **)&dri->dri2_extension)) {
++		drv_loge("DRI driver %s has no compatible DRI2 extension\n", driver_suffix);
+ 		goto free_handle;
++	}
+ 
+ 	dri->device = dri->dri2_extension->createNewScreen2(0, dri->fd, loader_extensions,
+ 							    dri->extensions, &dri->configs, NULL);
+-	if (!dri->device)
++	if (!dri->device) {
++		drv_loge("DRI driver %s could not create a screen\n", driver_suffix);
+ 		goto free_handle;
++	}
+ 
+ 	dri->context =
+ 	    dri->dri2_extension->createNewContext(dri->device, *dri->configs, NULL, NULL);
+ 
+-	if (!dri->context)
++	if (!dri->context) {
++		drv_loge("DRI driver %s could not create a context\n", driver_suffix);
+ 		goto free_screen;
++	}
+ 
+ 	if (!lookup_extension(dri->core_extension->getExtensions(dri->device), __DRI_IMAGE, 12,
+-			      (const __DRIextension **)&dri->image_extension))
++			      (const __DRIextension **)&dri->image_extension)) {
++		drv_loge("DRI driver %s has no compatible image extension\n", driver_suffix);
+ 		goto free_context;
++	}
+ 
+ 	if (!lookup_extension(dri->core_extension->getExtensions(dri->device), __DRI2_FLUSH, 4,
+-			      (const __DRIextension **)&dri->flush_extension))
++			      (const __DRIextension **)&dri->flush_extension)) {
++		drv_loge("DRI driver %s has no compatible flush extension\n", driver_suffix);
+ 		goto free_context;
++	}
+ 
+ 	return dri;
+ 
+diff --git a/drv.c b/drv.c
+index 4f5f74a..ec17b72 100644
+--- a/drv.c
++++ b/drv.c
+@@ -104,8 +104,10 @@ static const struct backend *drv_get_backend(int fd)
+ 
+ 	drm_version = drmGetVersion(fd);
+ 
+-	if (!drm_version)
++	if (!drm_version) {
++		drv_loge("drmGetVersion failed while selecting a minigbm backend\n");
+ 		return NULL;
++	}
+ 
+ 	for (i = 0; i < ARRAY_SIZE(drv_backend_list); i++) {
+ 		const struct backend *b = drv_backend_list[i];
+@@ -115,6 +117,7 @@ static const struct backend *drv_get_backend(int fd)
+ 		}
+ 	}
+ 
++	drv_loge("no minigbm backend for DRM driver '%s'\n", drm_version->name);
+ 	drmFreeVersion(drm_version);
+ 	return NULL;
+ }
+@@ -165,6 +168,8 @@ struct driver *drv_create(int fd, const struct backend *backend)
+ 		/* this might update drv->backend to point to another sub-backend */
+ 		ret = drv->backend->init(drv);
+ 		if (ret) {
++			drv_loge("minigbm backend '%s' initialization failed: %d\n",
++				 drv->backend->name, ret);
+ 			drv_array_destroy(drv->combos);
+ 			goto free_mappings;
+ 		}
+diff --git a/drv_helpers.h b/drv_helpers.h
+index 6ecf4ec..40a2326 100644
+--- a/drv_helpers.h
++++ b/drv_helpers.h
+@@ -19,6 +19,7 @@ extern "C" {
+ struct format_metadata;
+ 
+ extern const struct backend backend_dma_heap;
++extern const struct backend backend_dma_heap_images;
+ 
+ uint32_t drv_height_from_format(uint32_t format, uint32_t height, size_t plane);
+ uint32_t drv_vertical_subsampling_from_format(uint32_t format, size_t plane);
+diff --git a/intel_defines.h b/intel_defines.h
+index b43477f..2e01a63 100644
+--- a/intel_defines.h
++++ b/intel_defines.h
+@@ -42,6 +42,13 @@ static const uint64_t gen12_modifier_order[] = {
+ 	DRM_FORMAT_MOD_LINEAR,
+ };
+ 
++/* Xe-HPG (DG2, ATS-M) has Tile4 and no Y tiling. */
++static const uint64_t xe_hpg_modifier_order[] = {
++	I915_FORMAT_MOD_4_TILED,
++	I915_FORMAT_MOD_X_TILED,
++	DRM_FORMAT_MOD_LINEAR,
++};
++
+ static const uint64_t xe_lpdp_modifier_order[] = {
+ 	/* TODO(ryanneph): I915_FORMAT_MOD_4_TILED_MTL_RC_CCS, */
+ 	I915_FORMAT_MOD_4_TILED,
+@@ -81,6 +88,12 @@ const uint16_t lnl_ids[] = {
+ const uint16_t ptl_ids[] = { 0xB080, 0xB081, 0xB082, 0xB083, 0xB08F,
+ 			     0xB090, 0xB0A0, 0xB0B0, 0xFD80, 0xFD81 };
+ 
++/* DG2 (Arc Alchemist) and ATS-M, as the kernel's INTEL_DG2_IDS and INTEL_ATS_M_IDS. */
++const uint16_t dg2_ids[] = { 0x5690, 0x5691, 0x5692, 0x5693, 0x5694, 0x5695, 0x5696, 0x5697,
++			     0x56A0, 0x56A1, 0x56A2, 0x56A3, 0x56A4, 0x56A5, 0x56A6, 0x56B0,
++			     0x56B1, 0x56B2, 0x56B3, 0x56BA, 0x56BB, 0x56BC, 0x56BD, 0x56BE,
++			     0x56BF, 0x56C0, 0x56C1, 0x56C2 };
++
+ const uint16_t nvl_ids[] = {
+        /* NVL-S */
+        0xD740,
+diff --git a/msm.c b/msm.c
+index 33198e5..97c40d7 100644
+--- a/msm.c
++++ b/msm.c
+@@ -36,6 +36,14 @@
+ 
+ #define MSM_UBWC_TILING 1
+ 
++#ifndef MSM_BO_CACHED_COHERENT
++#define MSM_BO_CACHED_COHERENT 0x080000
++#endif
++
++struct msm_priv {
++	bool has_cached_coherent;
++};
++
+ static const uint32_t render_target_formats[] = { DRM_FORMAT_ABGR8888,	   DRM_FORMAT_ARGB8888,
+ 						  DRM_FORMAT_RGB565,	   DRM_FORMAT_XBGR8888,
+ 						  DRM_FORMAT_XRGB8888,	   DRM_FORMAT_ABGR2101010,
+@@ -222,8 +230,43 @@ static bool should_avoid_ubwc(void)
+ 	return false;
+ }
+ 
++static bool msm_probe_cached_coherent(int fd)
++{
++	struct drm_msm_gem_new req = {
++		.size = BUFFER_SIZE_ALIGN,
++		.flags = MSM_BO_CACHED_COHERENT,
++	};
++
++	if (drmIoctl(fd, DRM_IOCTL_MSM_GEM_NEW, &req) != 0)
++		return false;
++
++	struct drm_gem_close close_req = {
++		.handle = req.handle,
++	};
++	drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &close_req);
++	return true;
++}
++
++static bool msm_use_cached_coherent(const struct bo *bo)
++{
++	const struct msm_priv *priv = bo->drv->priv;
++	const uint64_t non_coherent_hw =
++	    BO_USE_SCANOUT | BO_USE_CAMERA_READ | BO_USE_CAMERA_WRITE;
++
++	if (!priv || !priv->has_cached_coherent)
++		return false;
++	if (bo->meta.tiling != 0)
++		return false;
++	if (!(bo->meta.use_flags & (BO_USE_SW_READ_OFTEN | BO_USE_SW_READ_RARELY)))
++		return false;
++	if (bo->meta.use_flags & non_coherent_hw)
++		return false;
++	return true;
++}
++
+ static int msm_init(struct driver *drv)
+ {
++	struct msm_priv *priv;
+ 	struct format_metadata metadata;
+ 	uint64_t render_use_flags = BO_USE_RENDER_MASK | BO_USE_SCANOUT;
+ 	uint64_t texture_use_flags = BO_USE_TEXTURE_MASK | BO_USE_HW_VIDEO_DECODER;
+@@ -236,6 +279,12 @@ static int msm_init(struct driver *drv)
+ 	uint64_t sw_flags =
+ 	    (BO_USE_RENDERSCRIPT | BO_USE_SW_MASK | BO_USE_LINEAR | BO_USE_FRONT_RENDERING);
+ 
++	priv = calloc(1, sizeof(*priv));
++	if (!priv)
++		return -ENOMEM;
++	priv->has_cached_coherent = msm_probe_cached_coherent(drv->fd);
++	drv->priv = priv;
++
+ 	drv_add_combinations(drv, render_target_formats, ARRAY_SIZE(render_target_formats),
+ 			     &LINEAR_METADATA, render_use_flags | BO_USE_GPU_DATA_BUFFER);
+ 
+@@ -298,6 +347,12 @@ static int msm_init(struct driver *drv)
+ 	return 0;
+ }
+ 
++static void msm_close(struct driver *drv)
++{
++	free(drv->priv);
++	drv->priv = NULL;
++}
++
+ static int msm_bo_create_for_modifier(struct bo *bo, uint32_t width, uint32_t height,
+ 				      uint32_t format, const uint64_t modifier)
+ {
+@@ -307,7 +362,12 @@ static int msm_bo_create_for_modifier(struct bo *bo, uint32_t width, uint32_t he
+ 	bo->meta.tiling = (modifier == DRM_FORMAT_MOD_QCOM_COMPRESSED) ? MSM_UBWC_TILING : 0;
+ 	msm_calculate_layout(bo);
+ 
+-	req.flags = MSM_BO_WC | MSM_BO_SCANOUT;
++	if (msm_use_cached_coherent(bo)) {
++		req.flags = MSM_BO_CACHED_COHERENT;
++		bo->meta.cached = true;
++	} else {
++		req.flags = MSM_BO_WC | MSM_BO_SCANOUT;
++	}
+ 	req.size = bo->meta.total_size;
+ 
+ 	ret = drmIoctl(bo->drv->fd, DRM_IOCTL_MSM_GEM_NEW, &req);
+@@ -376,6 +436,7 @@ static void *msm_bo_map(struct bo *bo, struct vma *vma, uint32_t map_flags)
+ const struct backend backend_msm = {
+ 	.name = "msm",
+ 	.init = msm_init,
++	.close = msm_close,
+ 	.bo_create = msm_bo_create,
+ 	.bo_create_with_modifiers = msm_bo_create_with_modifiers,
+ 	.bo_destroy = drv_gem_bo_destroy,
+diff --git a/vram_images.c b/vram_images.c
+new file mode 100644
+index 0000000..b03f09f
+--- /dev/null
++++ b/vram_images.c
+@@ -0,0 +1,440 @@
++/*
++ * Use of this source code is governed by a BSD-style license that can be
++ * found in the LICENSE file.
++ */
++
++/*
++ * RGB images in VRAM, in one of the GPU's own DRM modifiers. The Vulkan
++ * driver allocates them: an image made from its modifier list, device-local
++ * memory exported as a DMA-BUF, and the modifier it chose read back. The
++ * DMA-BUF keeps the memory, so the image and its allocation go at once.
++ */
++
++#define VK_NO_PROTOTYPES
++
++#include <dlfcn.h>
++#include <errno.h>
++#include <pthread.h>
++#include <stdbool.h>
++#include <string.h>
++#include <unistd.h>
++
++#include <vulkan/vulkan.h>
++
++#include "drv.h"
++#include "util.h"
++#include "vram_images.h"
++
++#define VRAM_MAX_MODIFIERS 16
++
++/* What every consumer of a gralloc buffer may do with its image. The clear
++ * needs TRANSFER_DST.
++ */
++#define VRAM_IMAGE_USAGE                                                                           \
++	(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |                        \
++	 VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
++#define VRAM_FORMAT_FEATURES                                                                       \
++	(VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |            \
++	 VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT)
++
++struct vram_format {
++	uint32_t drm_format;
++	VkFormat format;
++	bool listed;
++	uint32_t count;
++	uint64_t modifiers[VRAM_MAX_MODIFIERS];
++};
++
++/* Both DRM formats of a Vulkan format share its modifiers, found on first
++ * use.
++ */
++static struct vram_format vram_formats[] = {
++	{ .drm_format = DRM_FORMAT_ABGR8888, .format = VK_FORMAT_R8G8B8A8_UNORM },
++	{ .drm_format = DRM_FORMAT_XBGR8888, .format = VK_FORMAT_R8G8B8A8_UNORM },
++	{ .drm_format = DRM_FORMAT_ARGB8888, .format = VK_FORMAT_B8G8R8A8_UNORM },
++	{ .drm_format = DRM_FORMAT_XRGB8888, .format = VK_FORMAT_B8G8R8A8_UNORM },
++	{ .drm_format = DRM_FORMAT_RGB565, .format = VK_FORMAT_R5G6B5_UNORM_PACK16 },
++	{ .drm_format = DRM_FORMAT_ABGR2101010, .format = VK_FORMAT_A2B10G10R10_UNORM_PACK32 },
++	{ .drm_format = DRM_FORMAT_ABGR16161616F, .format = VK_FORMAT_R16G16B16A16_SFLOAT },
++};
++
++static struct {
++	pthread_mutex_t lock;
++	bool tried;
++	VkPhysicalDevice physical;
++	VkDevice device;
++	VkQueue queue;
++	VkCommandBuffer commands;
++	VkPhysicalDeviceMemoryProperties memory;
++	PFN_vkGetPhysicalDeviceFormatProperties2 GetPhysicalDeviceFormatProperties2;
++	PFN_vkGetPhysicalDeviceImageFormatProperties2 GetPhysicalDeviceImageFormatProperties2;
++	PFN_vkCreateImage CreateImage;
++	PFN_vkDestroyImage DestroyImage;
++	PFN_vkGetImageMemoryRequirements GetImageMemoryRequirements;
++	PFN_vkAllocateMemory AllocateMemory;
++	PFN_vkFreeMemory FreeMemory;
++	PFN_vkBindImageMemory BindImageMemory;
++	PFN_vkGetImageSubresourceLayout GetImageSubresourceLayout;
++	PFN_vkGetImageDrmFormatModifierPropertiesEXT GetImageDrmFormatModifierPropertiesEXT;
++	PFN_vkGetMemoryFdKHR GetMemoryFdKHR;
++	PFN_vkBeginCommandBuffer BeginCommandBuffer;
++	PFN_vkCmdPipelineBarrier CmdPipelineBarrier;
++	PFN_vkCmdClearColorImage CmdClearColorImage;
++	PFN_vkEndCommandBuffer EndCommandBuffer;
++	PFN_vkQueueSubmit QueueSubmit;
++	PFN_vkQueueWaitIdle QueueWaitIdle;
++} vk = { .lock = PTHREAD_MUTEX_INITIALIZER };
++
++/* An instance and a device of the first GPU, kept for the process. */
++static bool vram_open(void)
++{
++	static const char *const extensions[] = {
++		VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
++		VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
++		VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
++	};
++	const VkApplicationInfo application = {
++		.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
++		.pApplicationName = "minigbm",
++		.apiVersion = VK_API_VERSION_1_2,
++	};
++	const VkInstanceCreateInfo instance_info = {
++		.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
++		.pApplicationInfo = &application,
++	};
++	const float priority = 1.0f;
++	const VkDeviceQueueCreateInfo queue_info = {
++		.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
++		.queueFamilyIndex = 0,
++		.queueCount = 1,
++		.pQueuePriorities = &priority,
++	};
++	const VkDeviceCreateInfo device_info = {
++		.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
++		.queueCreateInfoCount = 1,
++		.pQueueCreateInfos = &queue_info,
++		.enabledExtensionCount = ARRAY_SIZE(extensions),
++		.ppEnabledExtensionNames = extensions,
++	};
++	const VkCommandPoolCreateInfo pool_info = {
++		.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
++		.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
++		.queueFamilyIndex = 0,
++	};
++	VkCommandBufferAllocateInfo commands_info = {
++		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
++		.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
++		.commandBufferCount = 1,
++	};
++	VkInstance instance;
++	VkCommandPool pool;
++	uint32_t count = 1;
++	VkResult result;
++
++	void *library = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
++	if (!library) {
++		drv_loge("VRAM images: no Vulkan library: %s\n", dlerror());
++		return false;
++	}
++	PFN_vkGetInstanceProcAddr instance_proc =
++	    (PFN_vkGetInstanceProcAddr)dlsym(library, "vkGetInstanceProcAddr");
++	if (!instance_proc)
++		return false;
++#define INSTANCE(name) ((PFN_vk##name)instance_proc(instance, "vk" #name))
++	instance = VK_NULL_HANDLE;
++	result = INSTANCE(CreateInstance)(&instance_info, NULL, &instance);
++	if (result != VK_SUCCESS) {
++		drv_loge("VRAM images: vkCreateInstance: %d\n", result);
++		return false;
++	}
++	result = INSTANCE(EnumeratePhysicalDevices)(instance, &count, &vk.physical);
++	if ((result != VK_SUCCESS && result != VK_INCOMPLETE) || count != 1) {
++		drv_loge("VRAM images: no GPU: %d\n", result);
++		return false;
++	}
++	/* A driver without the three extensions refuses here. */
++	result = INSTANCE(CreateDevice)(vk.physical, &device_info, NULL, &vk.device);
++	if (result != VK_SUCCESS) {
++		drv_loge("VRAM images: vkCreateDevice: %d\n", result);
++		return false;
++	}
++	INSTANCE(GetPhysicalDeviceMemoryProperties)(vk.physical, &vk.memory);
++	vk.GetPhysicalDeviceFormatProperties2 = INSTANCE(GetPhysicalDeviceFormatProperties2);
++	vk.GetPhysicalDeviceImageFormatProperties2 =
++	    INSTANCE(GetPhysicalDeviceImageFormatProperties2);
++	PFN_vkGetDeviceProcAddr device_proc = INSTANCE(GetDeviceProcAddr);
++#undef INSTANCE
++#define DEVICE(name) ((PFN_vk##name)device_proc(vk.device, "vk" #name))
++#define KEEP(name)                                                                                 \
++	if (!(vk.name = DEVICE(name))) {                                                           \
++		drv_loge("VRAM images: the driver has no vk" #name "\n");                          \
++		return false;                                                                      \
++	}
++	KEEP(CreateImage);
++	KEEP(DestroyImage);
++	KEEP(GetImageMemoryRequirements);
++	KEEP(AllocateMemory);
++	KEEP(FreeMemory);
++	KEEP(BindImageMemory);
++	KEEP(GetImageSubresourceLayout);
++	KEEP(GetImageDrmFormatModifierPropertiesEXT);
++	KEEP(GetMemoryFdKHR);
++	KEEP(BeginCommandBuffer);
++	KEEP(CmdPipelineBarrier);
++	KEEP(CmdClearColorImage);
++	KEEP(EndCommandBuffer);
++	KEEP(QueueSubmit);
++	KEEP(QueueWaitIdle);
++#undef KEEP
++	DEVICE(GetDeviceQueue)(vk.device, 0, 0, &vk.queue);
++	result = DEVICE(CreateCommandPool)(vk.device, &pool_info, NULL, &pool);
++	if (result != VK_SUCCESS)
++		return false;
++	commands_info.commandPool = pool;
++	result = DEVICE(AllocateCommandBuffers)(vk.device, &commands_info, &vk.commands);
++#undef DEVICE
++	return result == VK_SUCCESS;
++}
++
++/* Whether an image of `format` laid out in `modifier` exports as a DMA-BUF. */
++static bool vram_exports(VkFormat format, uint64_t modifier)
++{
++	const VkPhysicalDeviceImageDrmFormatModifierInfoEXT layout = {
++		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
++		.drmFormatModifier = modifier,
++		.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++	};
++	const VkPhysicalDeviceExternalImageFormatInfo external = {
++		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
++		.pNext = &layout,
++		.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++	};
++	const VkPhysicalDeviceImageFormatInfo2 info = {
++		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
++		.pNext = &external,
++		.format = format,
++		.type = VK_IMAGE_TYPE_2D,
++		.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
++		.usage = VRAM_IMAGE_USAGE,
++	};
++	VkExternalImageFormatProperties exported = {
++		.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
++	};
++	VkImageFormatProperties2 properties = {
++		.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
++		.pNext = &exported,
++	};
++
++	return vk.GetPhysicalDeviceImageFormatProperties2(vk.physical, &info, &properties) ==
++		   VK_SUCCESS &&
++	       (exported.externalMemoryProperties.externalMemoryFeatures &
++		VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT);
++}
++
++/* The driver's own modifiers for `entry`'s format: one plane, drawn into,
++ * sampled and exported. The driver lists the ones the compositor imports.
++ */
++static void vram_list(struct vram_format *entry)
++{
++	VkDrmFormatModifierPropertiesEXT listed[64];
++	VkDrmFormatModifierPropertiesListEXT list = {
++		.sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
++		.drmFormatModifierCount = ARRAY_SIZE(listed),
++		.pDrmFormatModifierProperties = listed,
++	};
++	VkFormatProperties2 properties = {
++		.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
++		.pNext = &list,
++	};
++
++	vk.GetPhysicalDeviceFormatProperties2(vk.physical, entry->format, &properties);
++	for (uint32_t i = 0; i < list.drmFormatModifierCount; i++) {
++		if (listed[i].drmFormatModifier == DRM_FORMAT_MOD_LINEAR ||
++		    listed[i].drmFormatModifierPlaneCount != 1 ||
++		    (listed[i].drmFormatModifierTilingFeatures & VRAM_FORMAT_FEATURES) !=
++			VRAM_FORMAT_FEATURES ||
++		    entry->count == VRAM_MAX_MODIFIERS ||
++		    !vram_exports(entry->format, listed[i].drmFormatModifier))
++			continue;
++		entry->modifiers[entry->count++] = listed[i].drmFormatModifier;
++	}
++	entry->listed = true;
++}
++
++/* Clears `image`: VRAM comes with whatever it last held. */
++static bool vram_clear(VkImage image)
++{
++	const VkCommandBufferBeginInfo begin = {
++		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
++		.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
++	};
++	const VkImageSubresourceRange all = {
++		.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++		.levelCount = 1,
++		.layerCount = 1,
++	};
++	const VkImageMemoryBarrier barrier = {
++		.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++		.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++		.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++		.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++		.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++		.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++		.image = image,
++		.subresourceRange = all,
++	};
++	const VkClearColorValue black = { 0 };
++	const VkSubmitInfo submit = {
++		.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
++		.commandBufferCount = 1,
++		.pCommandBuffers = &vk.commands,
++	};
++
++	if (vk.BeginCommandBuffer(vk.commands, &begin) != VK_SUCCESS)
++		return false;
++	vk.CmdPipelineBarrier(vk.commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++			      VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &barrier);
++	vk.CmdClearColorImage(vk.commands, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1,
++			      &all);
++	return vk.EndCommandBuffer(vk.commands) == VK_SUCCESS &&
++	       vk.QueueSubmit(vk.queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS &&
++	       vk.QueueWaitIdle(vk.queue) == VK_SUCCESS;
++}
++
++static int vram_image_create_locked(struct vram_format *entry, uint32_t width, uint32_t height,
++				    uint64_t limit, struct vram_image *out)
++{
++	const VkImageDrmFormatModifierListCreateInfoEXT modifiers = {
++		.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
++		.drmFormatModifierCount = entry->count,
++		.pDrmFormatModifiers = entry->modifiers,
++	};
++	const VkExternalMemoryImageCreateInfo external = {
++		.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
++		.pNext = &modifiers,
++		.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++	};
++	const VkImageCreateInfo image_info = {
++		.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++		.pNext = &external,
++		.imageType = VK_IMAGE_TYPE_2D,
++		.format = entry->format,
++		.extent = { width, height, 1 },
++		.mipLevels = 1,
++		.arrayLayers = 1,
++		.samples = VK_SAMPLE_COUNT_1_BIT,
++		.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
++		.usage = VRAM_IMAGE_USAGE,
++		.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++		.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++	};
++	VkMemoryDedicatedAllocateInfo dedicated = {
++		.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
++	};
++	const VkExportMemoryAllocateInfo exported = {
++		.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
++		.pNext = &dedicated,
++		.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++	};
++	VkMemoryAllocateInfo memory_info = {
++		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++		.pNext = &exported,
++		.memoryTypeIndex = UINT32_MAX,
++	};
++	VkMemoryGetFdInfoKHR fd_info = {
++		.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
++		.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++	};
++	const VkImageSubresource plane = {
++		.aspectMask = VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT,
++	};
++	VkImageDrmFormatModifierPropertiesEXT chosen = {
++		.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT,
++	};
++	VkMemoryRequirements requirements;
++	VkSubresourceLayout layout;
++	VkDeviceMemory memory = VK_NULL_HANDLE;
++	VkImage image;
++	off_t length;
++	int fd = -1;
++	int ret = -ENOMEM;
++
++	if (vk.CreateImage(vk.device, &image_info, NULL, &image) != VK_SUCCESS)
++		return -EINVAL;
++	vk.GetImageMemoryRequirements(vk.device, image, &requirements);
++	/* VRAM the CPU maps is scarce: take the plain kind where there is one. */
++	for (uint32_t i = 0; i < vk.memory.memoryTypeCount; i++) {
++		VkMemoryPropertyFlags flags = vk.memory.memoryTypes[i].propertyFlags;
++		if (!(requirements.memoryTypeBits & (1u << i)) ||
++		    !(flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
++			continue;
++		if (memory_info.memoryTypeIndex == UINT32_MAX)
++			memory_info.memoryTypeIndex = i;
++		if (!(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
++			memory_info.memoryTypeIndex = i;
++			break;
++		}
++	}
++	if (memory_info.memoryTypeIndex == UINT32_MAX || requirements.size > limit)
++		goto out;
++	memory_info.allocationSize = requirements.size;
++	dedicated.image = image;
++	if (vk.AllocateMemory(vk.device, &memory_info, NULL, &memory) != VK_SUCCESS ||
++	    vk.BindImageMemory(vk.device, image, memory, 0) != VK_SUCCESS || !vram_clear(image) ||
++	    vk.GetImageDrmFormatModifierPropertiesEXT(vk.device, image, &chosen) != VK_SUCCESS)
++		goto out;
++	vk.GetImageSubresourceLayout(vk.device, image, &plane, &layout);
++	fd_info.memory = memory;
++	if (layout.rowPitch > UINT32_MAX || layout.offset >= requirements.size ||
++	    vk.GetMemoryFdKHR(vk.device, &fd_info, &fd) != VK_SUCCESS)
++		goto out;
++	/* The driver rounds the DMA-BUF up; an import names its whole size. */
++	length = lseek(fd, 0, SEEK_END);
++	if (length < (off_t)requirements.size || (uint64_t)length > limit) {
++		close(fd);
++		goto out;
++	}
++	out->fd = fd;
++	out->modifier = chosen.drmFormatModifier;
++	out->stride = layout.rowPitch;
++	out->offset = layout.offset;
++	out->size = length;
++	ret = 0;
++out:
++	vk.DestroyImage(vk.device, image, NULL);
++	if (memory != VK_NULL_HANDLE)
++		vk.FreeMemory(vk.device, memory, NULL);
++	return ret;
++}
++
++int vram_image_create(uint32_t drm_format, uint32_t width, uint32_t height, uint64_t limit,
++		      struct vram_image *out)
++{
++	static bool opened;
++	struct vram_format *entry = NULL;
++	int ret = -ENOTSUP;
++
++	for (size_t i = 0; i < ARRAY_SIZE(vram_formats); i++) {
++		if (vram_formats[i].drm_format == drm_format)
++			entry = &vram_formats[i];
++	}
++	if (!entry)
++		return -ENOTSUP;
++
++	pthread_mutex_lock(&vk.lock);
++	if (!vk.tried) {
++		vk.tried = true;
++		opened = vram_open();
++	}
++	if (opened) {
++		if (!entry->listed) {
++			vram_list(entry);
++			drv_logi("VRAM images: %u layouts for format %.4s\n", entry->count,
++				 (const char *)&entry->drm_format);
++		}
++		if (entry->count)
++			ret = vram_image_create_locked(entry, width, height, limit, out);
++	}
++	pthread_mutex_unlock(&vk.lock);
++	return ret;
++}
+diff --git a/vram_images.h b/vram_images.h
+new file mode 100644
+index 0000000..6d546c7
+--- /dev/null
++++ b/vram_images.h
+@@ -0,0 +1,44 @@
++/*
++ * Use of this source code is governed by a BSD-style license that can be
++ * found in the LICENSE file.
++ */
++
++#ifndef VRAM_IMAGES_H
++#define VRAM_IMAGES_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* One plane in a DMA-BUF of `size` bytes, which the caller owns. */
++struct vram_image {
++	int fd;
++	uint64_t modifier;
++	uint32_t stride;
++	uint32_t offset;
++	uint64_t size;
++};
++
++typedef int (*vram_image_allocator)(uint32_t drm_format, uint32_t width, uint32_t height,
++				    uint64_t limit, struct vram_image *out);
++
++/* An image in VRAM of at most `limit` bytes, cleared. Fails where the Vulkan
++ * driver offers no layout of its own for the format: the buffer then belongs
++ * in system memory.
++ */
++int vram_image_create(uint32_t drm_format, uint32_t width, uint32_t height, uint64_t limit,
++		      struct vram_image *out);
++
++/* Where the DMA-heap image allocator gets VRAM; unset, every image is LINEAR
++ * system memory. The gralloc allocator sets it, which keeps Vulkan out of
++ * libgbm.
++ */
++extern vram_image_allocator dma_heap_image_vram;
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/xe.c b/xe.c
+index 33f80f3..c4c2643 100644
+--- a/xe.c
++++ b/xe.c
+@@ -36,6 +36,8 @@ struct xe_device {
+ 	uint32_t graphics_version;
+ 	int device_id;
+ 	bool is_xelpd;
++	/* Xe-HPG: Tile4 like Meteor Lake, without its newer compression. */
++	bool is_dg2;
+ 	/*TODO : cleanup is_mtl_or_newer to avoid adding variables for every new platforms */
+ 	bool is_mtl_or_newer;
+ 	int32_t has_hw_protection;
+@@ -58,6 +60,7 @@ static void xe_info_from_device_id(struct xe_device *xe)
+ 	unsigned i;
+ 	xe->graphics_version = 0;
+ 	xe->is_xelpd = false;
++	xe->is_dg2 = false;
+ 	xe->is_mtl_or_newer = false;
+ 
+ 	/* search lists from most-->least specific */
+@@ -101,6 +104,14 @@ static void xe_info_from_device_id(struct xe_device *xe)
+ 		}
+ 	}
+ 
++	for (i = 0; i < ARRAY_SIZE(dg2_ids); i++) {
++		if (dg2_ids[i] == xe->device_id) {
++			xe->graphics_version = 12;
++			xe->is_dg2 = true;
++			return;
++		}
++	}
++
+ 	/* Gen 12 */
+ 	for (i = 0; i < ARRAY_SIZE(gen12_ids); i++) {
+ 		if (gen12_ids[i] == xe->device_id) {
+@@ -123,6 +134,9 @@ static void xe_get_modifier_order(struct xe_device *xe)
+ 	if (xe->is_mtl_or_newer) {
+ 		xe->modifier.order = xe_lpdp_modifier_order;
+ 		xe->modifier.count = ARRAY_SIZE(xe_lpdp_modifier_order);
++	} else if (xe->is_dg2) {
++		xe->modifier.order = xe_hpg_modifier_order;
++		xe->modifier.count = ARRAY_SIZE(xe_hpg_modifier_order);
+ 	} else if (xe->is_xelpd) {
+ 		xe->modifier.order = gen12_modifier_order;
+ 		xe->modifier.count = ARRAY_SIZE(gen12_modifier_order);
+@@ -240,7 +254,7 @@ static int xe_add_combinations(struct driver *drv)
+ 	    BO_USE_TEXTURE | BO_USE_HW_VIDEO_DECODER | hw_protected | BO_USE_HW_VIDEO_ENCODER |
+ 	    (xe->graphics_version >= 11 ? BO_USE_SCANOUT : 0) | render_not_linear;
+ 
+-	if (xe->is_mtl_or_newer) {
++	if (xe->is_mtl_or_newer || xe->is_dg2) {
+ 		struct format_metadata metadata_4_tiled = { .tiling = XE_TILING_4,
+ 							    .priority = 3,
+ 							    .modifier = I915_FORMAT_MOD_4_TILED };

@@ -13,7 +13,7 @@
 +            synchronized (mGlobalLock) {
 +                WindowState target = mWindowMap.get(window);
 +                Task task = target == null ? null : target.getTask();
-+                return target != null && target.mOwnerUid == uid && task != null
++                return target != null && target.getOwningUid() == uid && task != null
 +                        ? task.mTaskId : 0;
 +            }
 +        }

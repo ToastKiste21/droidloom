@@ -1,16 +1,3 @@
-Subject: [PATCH] Droidloom: keep each producer's buffer pool imported
-
-Idle imports were kept up to three per layer, twelve in all and 96 MiB.
-A video decoder rotates about a dozen buffers and an app four full-window
-ones, so playback evicted a buffer every frame. Each frame then waited on
-a new import, SurfaceFlinger composed it meanwhile, and the direct scene
-followed a frame later: every video frame was drawn twice.
-
-An idle import now stays while its layer shows a compatible allocation
-and something besides the import cache holds the buffer, normally the
-client cache of its producer. A buffer the producer freed, an old size
-and a removed layer leave as soon as the host has stopped reading them.
-
 diff --git a/services/surfaceflinger/DroidloomImportRetention.h b/services/surfaceflinger/DroidloomImportRetention.h
 index a4d9031..7e2b7dd 100644
 --- a/services/surfaceflinger/DroidloomImportRetention.h

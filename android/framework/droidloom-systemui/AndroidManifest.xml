@@ -6,6 +6,7 @@
         android:protectionLevel="signature" />
     <uses-permission android:name="com.android.systemui.permission.SELF" />
     <uses-permission android:name="android.permission.STATUS_BAR_SERVICE" />
+    <uses-permission android:name="android.permission.USE_BIOMETRIC_INTERNAL" />
     <uses-permission android:name="android.permission.ACCESS_KEYGUARD_SECURE_STORAGE" />
     <uses-permission android:name="android.permission.INTERACT_ACROSS_USERS_FULL" />
     <uses-permission android:name="android.permission.READ_CLIPBOARD_IN_BACKGROUND" />

@@ -1,11 +1,3 @@
-Subject: [PATCH] Droidloom: let go of composition targets the host released
-
-The host releases a task's composition targets 10 s after the task was
-last composed. SurfaceFlinger kept every target it ever imported, in the
-task's native window and in the task's texture map, so the buffers stayed
-allocated. Both now drop them after the same 10 s without composition; a
-later composition imports the targets the host hands out again.
-
 diff --git a/services/surfaceflinger/DroidloomNativeWindow.cpp b/services/surfaceflinger/DroidloomNativeWindow.cpp
 index 6193efd..73cb2e7 100644
 --- a/services/surfaceflinger/DroidloomNativeWindow.cpp
@@ -71,10 +63,10 @@ index 7886437..8beb191 100644
  };
  
 diff --git a/services/surfaceflinger/SurfaceFlinger.cpp b/services/surfaceflinger/SurfaceFlinger.cpp
-index 52b3d5f..2b1e9c2 100644
+index 26132d3..ebde5ed 100644
 --- a/services/surfaceflinger/SurfaceFlinger.cpp
 +++ b/services/surfaceflinger/SurfaceFlinger.cpp
-@@ -3608,6 +3608,12 @@ CompositeResultsPerDisplay SurfaceFlinger::composite(
+@@ -3922,6 +3922,12 @@ CompositeResultsPerDisplay SurfaceFlinger::composite(
          // read the requested layer state rather than the snapshot list.
          std::optional<std::unordered_set<int32_t>> attachedTasks;
          for (auto output = taskOutputs.begin(); output != taskOutputs.end();) {

@@ -1,27 +1,5 @@
-Subject: [PATCH] Droidloom: frame lanes for directly shown layers
-
-A game shown directly still sent every frame through SurfaceFlinger: a
-transaction, a latch, a scene for the host and a release back. With
-FRAME_LANES (capability bit 9) a layer shown directly whose scene has
-settled gets a lane: a socket pair whose host end goes to the host with
-BindLane (opcode 14) and a copy of the layer's buffer release channel,
-and whose app end goes to the app through that release channel, in a
-grant record its queue tells from a release by its first word. The app
-then sends plain frames to the host itself, and the host releases them
-through the same channel.
-
-While the frame SurfaceFlinger last sent for a laned layer stays current,
-its records keep what the host shows (flag bit 2), with the geometry
-SurfaceFlinger computes. A newer frame of its own goes as usual. The lane
-ends (RevokeLane, opcode 15) with its layer, its format, after eight such
-frames, and before composition. The host reports a lane's first shown
-frame (event 0x8008); before composition, layers whose lanes showed frames
-keep the host's frame, and composition waits up to 50 ms for their apps to
-send what their lanes showed, so it never samples an older frame. A lane
-that ends unused doubles its layer's wait for the next, up to 16 s.
-
 diff --git a/libs/gui/BufferReleaseChannel.cpp b/libs/gui/BufferReleaseChannel.cpp
-index 4f495d0..b5744db 100644
+index 27049af..e056e33 100644
 --- a/libs/gui/BufferReleaseChannel.cpp
 +++ b/libs/gui/BufferReleaseChannel.cpp
 @@ -26,8 +26,12 @@
@@ -642,10 +620,10 @@ index 6503bd9..bbabe25 100644
      // Shape of the last scene the host could not place, composed until it changes.
      std::vector<uint64_t> mUnplaceable;
 diff --git a/services/surfaceflinger/SurfaceFlinger.cpp b/services/surfaceflinger/SurfaceFlinger.cpp
-index 12cfa73..d12dc33 100644
+index a2610cc..f1fa4b1 100644
 --- a/services/surfaceflinger/SurfaceFlinger.cpp
 +++ b/services/surfaceflinger/SurfaceFlinger.cpp
-@@ -138,6 +138,7 @@
+@@ -140,6 +140,7 @@
  #include "Display/DisplayIdentification.h"
  #include "Display/PhysicalDisplay.h"
  #include "DisplayDevice.h"
@@ -653,7 +631,7 @@ index 12cfa73..d12dc33 100644
  #include "DroidloomNativeWindow.h"
  #include "DroidloomTaskWork.h"
  #include "DroidloomTiming.h"
-@@ -6562,6 +6563,7 @@ uint32_t SurfaceFlinger::updateLayerCallbacksAndStats(const FrameTimelineInfo& f
+@@ -7172,6 +7173,7 @@ uint32_t SurfaceFlinger::updateLayerCallbacksAndStats(
  
      if (what & layer_state_t::eBufferReleaseChannelChanged) {
          layer->setBufferReleaseChannel(s.bufferReleaseChannel);
