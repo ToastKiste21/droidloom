@@ -48,6 +48,8 @@ pub const TARGETS: &[&str] = &[
     "android.hardware.graphics.allocator-service.minigbm",
     "mapper.minigbm",
     "libandroid_net_connectivity_com_android_net_module_util_jni",
+    // BpfMap's JNI lives in this shared library since Android 17 QPR2.
+    "libnet_utils_device_common_bpfjni",
     "libservice-connectivity",
     "libnetd_updatable",
     "services",
@@ -88,6 +90,9 @@ pub fn apex_output(name: &str) -> Option<&'static str> {
         ),
         "libservice-connectivity" => Some(
             "soong/.intermediates/packages/modules/Connectivity/service/libservice-connectivity/android_x86_64_shared/libservice-connectivity.so",
+        ),
+        "libnet_utils_device_common_bpfjni" => Some(
+            "soong/.intermediates/packages/modules/Connectivity/staticlibs/native/bpfmapjni/libnet_utils_device_common_bpfjni/android_x86_64_shared/libnet_utils_device_common_bpfjni.so",
         ),
         "libnetd_updatable" => Some(
             "soong/.intermediates/packages/modules/Connectivity/bpf/netd/libnetd_updatable/android_x86_64_shared_cfi/libnetd_updatable.so",

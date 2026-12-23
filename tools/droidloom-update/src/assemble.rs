@@ -427,6 +427,10 @@ pub fn assemble_artifacts(
             "libservice-connectivity",
             "compat/classpath-compat/lib64/libservice-connectivity.so",
         ),
+        (
+            "libnet_utils_device_common_bpfjni",
+            "compat/classpath-compat/lib64/libnet_utils_device_common_bpfjni.so",
+        ),
     ] {
         copy(
             &work
