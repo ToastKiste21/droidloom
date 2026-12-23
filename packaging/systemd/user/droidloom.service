@@ -18,6 +18,10 @@ Environment=DROIDLOOM_MODE=desktop
 EnvironmentFile=-%t/droidloom/session.env
 ExecStartPre=/usr/bin/systemctl start droidloomd.service
 ExecStart=/usr/bin/droidloom-wayland
+# Losing the window bridge takes every Android window with it. User services
+# start at 200; 100, the user manager's own score, is the lowest it may set.
+# The cell (droidloomd.service) runs at 300, so the kernel picks it first.
+OOMScoreAdjust=100
 ExecStartPost=/usr/bin/droidloomctl start --cell
 # The daemon owns cell teardown; signal it directly so busy RPCs can cancel.
 ExecStopPost=/usr/bin/systemctl stop droidloomd.service

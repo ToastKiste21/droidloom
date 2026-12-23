@@ -12,6 +12,10 @@ KillMode=mixed
 # A kernel OOM kill of one Android process is Android's to handle. The default
 # (stop) would tear down the whole cell and every Droidloom window with it.
 OOMPolicy=continue
+# Every Android process inherits this score, so under host memory pressure the
+# kernel picks the cell before desktop applications (200) and the window
+# bridge (100). lmkd raises cached apps further, up to 1000, never below this.
+OOMScoreAdjust=300
 # The cell's cgroup root is the group droidloomd runs in, and Android's netd
 # attaches its BPF programs there. Hosts that put their own programs on the
 # unit's group (IP accounting, NixOS's default) make those attaches fail, so
