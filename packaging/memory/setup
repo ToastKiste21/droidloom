@@ -1,0 +1,37 @@
+#!/system/bin/sh
+# Android init invokes this once after boot, as root without capabilities
+# (droidloom-framework.rc).
+#
+# The activity manager's memory settings for the cell: at most 16 cached
+# processes, empty ones dropped after 30 minutes, and its own kills of cached
+# apps when swap runs low. They live in DeviceConfig, which clearing Android's
+# storage or a rescue reset empties, so they are set again at every start.
+# Setting persist.vendor.droidloom.memory_defaults to 0 leaves them alone.
+export PATH=/system/bin:/system/xbin
+status=0
+if [ "$(getprop persist.vendor.droidloom.memory_defaults)" != 0 ]; then
+    for setting in max_cached_processes=16 max_empty_time_millis=1800000 \
+            proactive_kills_enabled=true; do
+        key=${setting%%=*}
+        value=${setting#*=}
+        if [ "$(cmd device_config get activity_manager "$key")" != "$value" ]; then
+            cmd device_config put activity_manager "$key" "$value" || status=1
+        fi
+    done
+fi
+# Apps the cell has no use for (system image updates, device diagnostics,
+# system tracing, carrier entitlement), which Android would otherwise start in
+# the background. Disabled once per Android storage, so enabling one again
+# in Settings stays.
+marker=/data/local/tmp/droidloom-memory-apps.v1
+if [ ! -e "$marker" ]; then
+    apps=0
+    for package in com.android.dynsystem com.android.devicediagnostics \
+            com.android.traceur com.android.imsserviceentitlement; do
+        if [ -n "$(cmd package path --user 0 "$package" 2>/dev/null)" ]; then
+            cmd package disable-user --user 0 "$package" >/dev/null || apps=1
+        fi
+    done
+    if [ "$apps" = 0 ]; then : > "$marker"; else status=1; fi
+fi
+exit "$status"

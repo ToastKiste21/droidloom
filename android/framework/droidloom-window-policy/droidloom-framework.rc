@@ -91,7 +91,21 @@ service droidloom-location-setup /system/bin/sh /droidloom/ime/location-setup
     oneshot
     stdio_to_kmsg
 
+# The activity manager's cached-process limits and the apps the cell leaves
+# disabled; see the script. The shell user may write only allowlisted
+# DeviceConfig flags, and max_empty_time_millis is not one; Android grants uid
+# 0 every permission, so the script runs as root, but without capabilities.
+service droidloom-memory-setup /system/bin/sh /droidloom/ime/memory-setup
+    class late_start
+    user root
+    group shell
+    capabilities
+    disabled
+    oneshot
+    stdio_to_kmsg
+
 on property:sys.boot_completed=1
     start droidloom-ime-setup
     start droidloom-location-setup
+    start droidloom-memory-setup
     start droidloom-app-optimize

@@ -508,6 +508,7 @@ pub fn assemble_artifacts(
         ("packaging/ime/setup", "ime/setup"),
         ("packaging/home/setup", "ime/home-setup"),
         ("packaging/location/setup", "ime/location-setup"),
+        ("packaging/memory/setup", "ime/memory-setup"),
         (
             "android/framework/droidloom-home/droidloom-home.rc",
             "ime/droidloom-home.rc",
