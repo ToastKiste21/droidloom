@@ -3,9 +3,10 @@
 # The stock Android 17 lmkd exits in libmemevents while entering a shared-kernel
 # cell. ActivityManager synchronously waits for its control socket while holding
 # the global activity lock, so leaving the socket disconnected makes every app
-# process time out during attach. The narrow Rust endpoint drains process-score
-# updates and returns zero/success for synchronous commands, but never kills a
-# process. Production memory policy remains owned by the enclosing runtime.
+# process time out during attach. The Rust replacement speaks the same protocol,
+# kills only cached processes (oom_score_adj >= 900) under memory pressure and
+# writes the process scores through the supervisor's /dev/droidloom-lmkd/proc
+# view, so the host OOM killer sees Android's ranking.
 
 service lmkd /vendor/bin/droidloom-lmkd-compat
     class core

@@ -402,9 +402,10 @@ rust_library {
     ],
 }
 
-// Development-only LMKD protocol endpoint. The Android cell's memory budget
-// is enforced outside Android; this keeps ActivityManager non-blocking without
-// claiming or implementing process-killing policy inside the guest.
+// LMKD replacement for the Android cell (stock lmkd cannot start there). It
+// speaks the full control protocol, kills only cached processes under memory
+// pressure and ranks the cell's processes for the host OOM killer; see the
+// crate root. Only bionic's libc and libstd: it writes to logd directly.
 rust_binary {
     name: "droidloom-lmkd-compat",
     crate_name: "droidloom_lmkd_compat",

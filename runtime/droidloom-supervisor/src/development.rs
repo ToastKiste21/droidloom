@@ -35,6 +35,10 @@ const ANDROID_SPARSE_MAGIC: [u8; 4] = 0xed26_ff3a_u32.to_le_bytes();
 const DEVELOPMENT_LOOP_DEVICES: u32 = 256;
 const ANDROID_SHARED_STORAGE_ROOT: &str = "data/media/0";
 const ANDROID_MEDIA_RW_ID: u32 = 1023;
+/// AID_LMKD, the user Android's lmkd service runs as.
+const ANDROID_LMKD_ID: u32 = 1069;
+/// lmkd's writable process view below the cell's private /dev.
+const LMKD_PROCESS_VIEW: &str = "droidloom-lmkd/proc";
 const MEDIA_PROVIDER_PACKAGE: &str = "com.android.providers.media.module";
 const DEVELOPMENT_SYSTEM_LOWER: &str = "system-lower";
 const BINDERFS_NAME_MAX: usize = 255;
@@ -1472,6 +1476,21 @@ fn expose_pressure_triggers(proc: &Path) -> Result<(), DevelopmentError> {
     remount(&pressure, "bind,rw,nosuid,nodev,noexec")
 }
 
+// Android ranks its processes by writing /proc/<pid>/oom_score_adj through
+// lmkd, but the cell's /proc is read-only. lmkd gets a second procfs instance
+// of the cell's PID namespace limited to the process directories (subset=pid:
+// no /proc/sys, sysrq-trigger or other global controls) and writable, in a
+// directory only lmkd may enter. It reaches no host process, and without it
+// Android still runs; lmkd then only kills.
+fn mount_lmkd_process_view(dev: &Path, owner: u32) -> Result<(), DevelopmentError> {
+    let view = dev.join(LMKD_PROCESS_VIEW);
+    let parent = view.parent().expect("the view has a parent directory");
+    fs::create_dir_all(&view).map_err(|source| io_error("create the lmkd process view", source))?;
+    set_mode(parent, 0o700)?;
+    set_owner(parent, owner, owner)?;
+    mount_filesystem("proc", &view, "nosuid,nodev,noexec,subset=pid")
+}
+
 // Bionic reads the CPU masks for get_nprocs()/sysconf; Unity also classifies
 // workers using capacity and maximum frequency. Missing masks silently make
 // Android report one CPU. Bind only these discovery attributes read-only:
@@ -1864,6 +1883,11 @@ fn create_private_dev(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
     let dev = root.join("dev");
     mount_tmpfs(&dev, "mode=0755,nosuid")?;
     mount_private_input(&dev)?;
+    if let Err(error) = mount_lmkd_process_view(&dev, ANDROID_LMKD_ID) {
+        eprintln!(
+            "droidloom-supervisor: lmkd cannot rank processes for the host OOM killer: {error}"
+        );
+    }
     for directory in ["pts", "binderfs", "block", "dri", "socket/droidloom"] {
         fs::create_dir_all(dev.join(directory))
             .map_err(|source| io_error("create private device directory", source))?;
@@ -2864,6 +2888,48 @@ mod tests {
             write_error(&proc.join("self/oom_score_adj"), b"500"),
             Some(libc::EROFS)
         );
+    }
+
+    #[test]
+    fn lmkd_process_view_holds_only_processes_and_writes_scores() {
+        if in_private_namespaces(
+            "development::tests::lmkd_process_view_holds_only_processes_and_writes_scores",
+        ) {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let proc = mount_cell_proc(root.path());
+        let dev = root.path().join("dev");
+        fs::create_dir(&dev).unwrap();
+        // Only root is mapped here; the cell uses ANDROID_LMKD_ID.
+        mount_lmkd_process_view(&dev, 0).unwrap();
+        let parent = dev.join("droidloom-lmkd");
+        assert_eq!(
+            fs::metadata(&parent).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        let view = dev.join(LMKD_PROCESS_VIEW);
+        let names: Vec<String> = fs::read_dir(&view)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert!(names.iter().any(|name| name == "self"));
+        assert!(names.iter().any(|name| name == "1"));
+        for global in ["sys", "sysrq-trigger", "meminfo", "pressure", "kcore"] {
+            assert!(!names.iter().any(|name| name == global), "{global} visible");
+        }
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let score = view.join(child.id().to_string()).join("oom_score_adj");
+        fs::write(&score, b"955").unwrap();
+        let cell_score = proc.join(child.id().to_string()).join("oom_score_adj");
+        assert_eq!(fs::read_to_string(&cell_score).unwrap().trim(), "955");
+        // The cell's /proc keeps refusing the same write.
+        assert_eq!(write_error(&cell_score, b"960"), Some(libc::EROFS));
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[test]
