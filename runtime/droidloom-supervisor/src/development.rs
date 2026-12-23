@@ -1425,6 +1425,7 @@ fn mount_proc_and_sys(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
     let network_sysctls = proc.join("sys/net");
     bind_mount(&network_sysctls, &network_sysctls, false)?;
     remount(&network_sysctls, "bind,rw,nosuid,nodev,noexec")?;
+    expose_pressure_triggers(&proc)?;
     project_private_bpf_sysctls(spec, root)?;
 
     // Do not expose the host sysfs device tree. ueventd coldboot would
@@ -1455,6 +1456,20 @@ fn mount_proc_and_sys(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
     let render_metadata = read_render_node_sysfs_metadata(&spec.render_node)?;
     publish_render_node_sysfs_metadata(&sys, &render_metadata)?;
     remount(&sys, "ro,nosuid,nodev,noexec")
+}
+
+// lmkd registers its memory-pressure triggers by writing to
+// /proc/pressure/memory. A trigger only selects which stalls wake the writer's
+// own descriptor and ends with it; reading and triggers change no kernel
+// state, so this subtree may be writable like /proc/sys/net. Hosts without
+// PSI have no such directory, and lmkd then falls back to polling.
+fn expose_pressure_triggers(proc: &Path) -> Result<(), DevelopmentError> {
+    let pressure = proc.join("pressure");
+    if !pressure.is_dir() {
+        return Ok(());
+    }
+    bind_mount(&pressure, &pressure, false)?;
+    remount(&pressure, "bind,rw,nosuid,nodev,noexec")
 }
 
 // Bionic reads the CPU masks for get_nprocs()/sysconf; Unity also classifies
@@ -2771,6 +2786,83 @@ mod tests {
                 .status()
                 .unwrap()
                 .success()
+        );
+    }
+
+    /// Re-runs `test` as root of a fresh user, mount and PID namespace, where
+    /// it may mount procfs, and reports whether it passed there.
+    fn in_private_namespaces(test: &str) -> bool {
+        const CHILD: &str = "DROIDLOOM_TEST_PRIVATE_NAMESPACES";
+        if std::env::var_os(CHILD).is_some() {
+            return false;
+        }
+        assert!(
+            std::process::Command::new("unshare")
+                .args(["--user", "--map-root-user", "--mount", "--pid", "--fork"])
+                .args(["--mount-proc", "--propagation=private"])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--test-threads=1"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap()
+                .success()
+        );
+        true
+    }
+
+    fn mount_cell_proc(root: &Path) -> PathBuf {
+        let proc = root.join("proc");
+        fs::create_dir(&proc).unwrap();
+        mount_filesystem("proc", &proc, "nosuid,nodev,noexec").unwrap();
+        bind_mount(&proc, &proc, false).unwrap();
+        remount(&proc, "bind,ro,nosuid,nodev,noexec").unwrap();
+        proc
+    }
+
+    fn write_error(path: &Path, bytes: &[u8]) -> Option<i32> {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|mut file| file.write_all(bytes))
+            .err()
+            .and_then(|error| error.raw_os_error())
+    }
+
+    #[test]
+    fn pressure_triggers_are_writable_below_a_read_only_proc() {
+        if !Path::new("/proc/pressure/memory").exists()
+            || in_private_namespaces(
+                "development::tests::pressure_triggers_are_writable_below_a_read_only_proc",
+            )
+        {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let proc = mount_cell_proc(root.path());
+        assert_eq!(
+            write_error(&proc.join("pressure/memory"), b"some 150000 2000000\0"),
+            Some(libc::EROFS)
+        );
+        expose_pressure_triggers(&proc).unwrap();
+        // An unprivileged trigger needs a whole 2 s window.
+        let mut trigger = fs::OpenOptions::new()
+            .write(true)
+            .open(proc.join("pressure/memory"))
+            .unwrap();
+        trigger.write_all(b"some 150000 2000000\0").unwrap();
+        assert!(
+            fs::read_to_string(proc.join("pressure/memory"))
+                .unwrap()
+                .starts_with("some avg10=")
+        );
+        // The rest of /proc stays read-only.
+        assert_eq!(
+            write_error(&proc.join("self/comm"), b"x"),
+            Some(libc::EROFS)
+        );
+        assert_eq!(
+            write_error(&proc.join("self/oom_score_adj"), b"500"),
+            Some(libc::EROFS)
         );
     }
 
