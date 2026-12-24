@@ -407,6 +407,10 @@ const PATCHES: &[(&str, &str)] = &[
     ),
     (
         "frameworks/native",
+        "android/aosp-patches/0047-installd-set-app-data-aside.patch",
+    ),
+    (
+        "frameworks/native",
         "android/graphene/frame-lanes-off.patch",
     ),
     (
@@ -480,6 +484,10 @@ const PATCHES: &[(&str, &str)] = &[
     (
         "frameworks/base",
         "android/framework/0015-droidloom-host-credential-confirmation.patch",
+    ),
+    (
+        "frameworks/base",
+        "android/framework/0016-droidloom-keep-app-data.patch",
     ),
     (
         "libnativehelper",

@@ -1,0 +1,86 @@
+Subject: [PATCH] Droidloom: installd can set app data aside
+
+With FLAG_DROIDLOOM_SET_ASIDE destroyAppData moves an app's private data
+below /data/droidloom-set-aside instead of deleting it. The framework asks for
+it when its package list does not name the app (android/framework/0016).
+
+diff --git a/cmds/installd/InstalldNativeService.cpp b/cmds/installd/InstalldNativeService.cpp
+index 152b974..1efef79 100644
+--- a/cmds/installd/InstalldNativeService.cpp
++++ b/cmds/installd/InstalldNativeService.cpp
+@@ -1357,6 +1357,33 @@ static int destroy_app_current_profiles(const std::string& pkgname, userid_t use
+         /*ignore_if_missing*/ true);
+ }
+ 
++// Droidloom: moves an app's data directory below /data/droidloom-set-aside,
++// where Android never looks. The files keep their owners and contents, so the
++// app's data can be put back. Never deletes: what cannot be moved stays.
++static binder::Status droidloom_set_aside(const std::string& path, const char* tree,
++                                          int32_t userId, const std::string& name) {
++    struct stat st;
++    if (lstat(path.c_str(), &st) != 0) {
++        return errno == ENOENT ? ok() : error("Failed to look at " + path);
++    }
++    std::string folder = android_data_dir + "droidloom-set-aside";
++    for (const std::string& part : {std::string(), std::string(tree), std::to_string(userId)}) {
++        if (!part.empty()) folder += "/" + part;
++        if (mkdir(folder.c_str(), 0711) != 0 && errno != EEXIST) {
++            return error("Failed to create " + folder);
++        }
++    }
++    std::string target = folder + "/" + name;
++    for (int i = 1; lstat(target.c_str(), &st) == 0; i++) {
++        target = StringPrintf("%s/%s.%d", folder.c_str(), name.c_str(), i);
++    }
++    if (rename(path.c_str(), target.c_str()) != 0) {
++        return error("Failed to set aside " + path + "; left in place");
++    }
++    LOG(WARNING) << "Kept " << path << " at " << target;
++    return ok();
++}
++
+ binder::Status InstalldNativeService::destroyAppData(const std::optional<std::string>& uuid,
+                                                      const std::string& packageName, int32_t userId,
+                                                      int32_t flags, int64_t ceDataInode,
+@@ -1375,6 +1402,26 @@ binder::Status InstalldNativeService::destroyAppData(const std::optional<std::st
+     const char* pkgname = packageName.c_str();
+ 
+     binder::Status res = ok();
++    if (flags & FLAG_DROIDLOOM_SET_ASIDE) {
++        for (const std::string& name : {packageName, packageName + kPccDataSuffix}) {
++            if (flags & FLAG_STORAGE_CE) {
++                // /data/user/0 is a mount of /data/data: a rename out of it
++                // would cross mounts.
++                const std::string path = uuid_ == nullptr && userId == 0
++                        ? android_data_dir + "data/" + name
++                        : create_data_user_ce_package_path(uuid_, userId, name.c_str());
++                binder::Status moved = droidloom_set_aside(path, "user", userId, name);
++                if (!moved.isOk()) res = moved;
++            }
++            if (flags & FLAG_STORAGE_DE) {
++                binder::Status moved = droidloom_set_aside(
++                        create_data_user_de_package_path(uuid_, userId, name.c_str()), "user_de",
++                        userId, name);
++                if (!moved.isOk()) res = moved;
++            }
++        }
++        return res;
++    }
+     if (flags & FLAG_STORAGE_CE) {
+         ScopedTrace tracer_ce("destroy_ce");
+         std::string path;
+diff --git a/cmds/installd/installd_constants.h b/cmds/installd/installd_constants.h
+index d3c8ec1..95297f0 100644
+--- a/cmds/installd/installd_constants.h
++++ b/cmds/installd/installd_constants.h
+@@ -34,6 +34,10 @@ constexpr size_t PKG_PATH_MAX = 1024u;  /* max size of any path we use */
+ // NOTE: keep in sync with Process.java
+ constexpr const char* kPccDataSuffix = "-pcc";
+ 
++// Droidloom, destroyAppData only: keep the data under /data/droidloom-set-aside.
++// NOTE: keep in sync with DroidloomAppKeeper.java
++constexpr int FLAG_DROIDLOOM_SET_ASIDE = 1 << 30;
++
+ #define ARRAY_SIZE(a) (sizeof(a) / sizeof(*(a)))
+ 
+ }  // namespace installd
