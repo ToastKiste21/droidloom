@@ -207,21 +207,22 @@ disabled. These projections may contain executable compatibility helpers, but
 they are not Android-writable storage and cannot target `/system`, `/vendor`,
 `/data`, or another Android namespace.
 
-## Private haptics, camera, fingerprint, location, sensor and infrared endpoints (DLDEV001)
+## Private haptics, camera, fingerprint, location, sensor, infrared and Bluetooth endpoints (DLDEV001)
 
 The user `droidloom-devices.socket` unit owns `%t/droidloom/haptics.sock`,
 `%t/droidloom/camera.sock`, `%t/droidloom/fingerprint.sock`,
-`%t/droidloom/location.sock`, `%t/droidloom/sensors.sock` and
-`%t/droidloom/infrared.sock` under the same
+`%t/droidloom/location.sock`, `%t/droidloom/sensors.sock`,
+`%t/droidloom/infrared.sock` and `%t/droidloom/bluetooth.sock` under the same
 mode-0700 runtime directory. The supervisor may bind only those inodes at
 `/dev/socket/droidloom/haptics`, `/dev/socket/droidloom/camera`,
 `/dev/socket/droidloom/fingerprint`, `/dev/socket/droidloom/location`,
-`/dev/socket/droidloom/sensors` and `/dev/socket/droidloom/infrared`. One
-broker, `droidloom-devices`, runs as the host user and serves all six; it
-authenticates the kernel-mapped UID of
+`/dev/socket/droidloom/sensors`, `/dev/socket/droidloom/infrared` and
+`/dev/socket/droidloom/bluetooth`. One broker, `droidloom-devices`, runs as
+the host user and serves all seven; it authenticates the kernel-mapped UID of
 the vibrator HAL (system, 1000), the camera provider (cameraserver, 1047),
 the authentication service (root, 0), the GNSS HAL (gps, 1021), the sensors
-HAL (system, 1000) and the consumer IR HAL (system, 1000) on each.
+HAL (system, 1000), the consumer IR HAL (system, 1000) and the Bluetooth HAL
+(bluetooth, 1002) on each.
 
 Records carry `DLDEV001`, a kind and bounded fields. Haptics clients send
 patterns of at most 64 steps and 30 seconds, which the broker plays through
@@ -286,6 +287,17 @@ tile drives, and sets its level, up to the LED's `max_brightness` and never as
 a strobe. The light goes out with the connection that lit it and with the
 broker. To Android it belongs to the first back camera, as a torch and at
 photos that ask for a flash.
+
+Bluetooth clients speak HCI to a controller that exists in the broker only.
+The adapter stays BlueZ's, with the host's headset on it: a search for
+low-energy devices is one of BlueZ's discovery sessions, a connection is made
+by BlueZ, and Android's ATT requests are answered from the services BlueZ
+read, with the handles they have over the air. There is no classic Bluetooth,
+no sound, no advertising and no pairing by Android; a device that needs a
+pairing is paired on the host. A device that plays the host's sound is not
+connected for Android. What Android had connected is disconnected with its
+link, what the host had connected is not. Nothing runs while Android's
+Bluetooth is off, which it is until the user switches it on.
 
 GNSS clients start and stop location. While started, the broker holds
 dmail's `org.dmail.Location1.Start` on a private system-bus connection, so

@@ -1,5 +1,5 @@
 [Unit]
-Description=Droidloom private Android haptics, camera, fingerprint, credential, location, brightness, motion sensor and infrared endpoints
+Description=Droidloom private Android haptics, camera, fingerprint, credential, location, brightness, motion sensor, infrared and Bluetooth endpoints
 PartOf=droidloom.service
 
 [Socket]
@@ -11,6 +11,7 @@ ListenSequentialPacket=%t/droidloom/location.sock
 ListenSequentialPacket=%t/droidloom/brightness.sock
 ListenSequentialPacket=%t/droidloom/sensors.sock
 ListenSequentialPacket=%t/droidloom/infrared.sock
+ListenSequentialPacket=%t/droidloom/bluetooth.sock
 SocketMode=0666
 DirectoryMode=0700
 RemoveOnStop=true

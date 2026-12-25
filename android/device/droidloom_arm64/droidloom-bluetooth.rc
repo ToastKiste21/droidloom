@@ -1,0 +1,8 @@
+# Android's Bluetooth stack reaches BlueZ through the host user's device broker
+# and the socket the supervisor binds into the cell.
+service vendor.bluetooth-droidloom /vendor/bin/hw/android.hardware.bluetooth-service.droidloom
+    class hal
+    user bluetooth
+    group bluetooth
+    interface aidl android.hardware.bluetooth.IBluetoothHci/default
+    stdio_to_kmsg

@@ -17,8 +17,10 @@
 //! positions on a fifth ([`location`]). Droidloom's SystemUI sets the
 //! host's backlight on a sixth ([`brightness`]). Android's sensor service
 //! reads the host's motion sensors on a seventh ([`sensors`]), and its
-//! consumer IR service sends its signals on an eighth ([`infrared`]).
+//! consumer IR service sends its signals on an eighth ([`infrared`]). Its
+//! Bluetooth stack finds a controller on a ninth ([`bluetooth`]).
 
+mod bluetooth;
 mod brightness;
 mod credential;
 mod fingerprint;
@@ -88,6 +90,9 @@ struct Arguments {
     /// Infrared socket, when not started by its socket unit.
     #[arg(long)]
     infrared_socket: Option<PathBuf>,
+    /// Bluetooth socket, when not started by its socket unit.
+    #[arg(long)]
+    bluetooth_socket: Option<PathBuf>,
     /// Host-mapped UID of Android's vibrator service (system).
     #[arg(long, default_value_t = 1000)]
     haptics_uid: u32,
@@ -112,6 +117,9 @@ struct Arguments {
     /// Host-mapped UID of Android's consumer IR service (system).
     #[arg(long, default_value_t = 1000)]
     infrared_uid: u32,
+    /// Host-mapped UID of Android's Bluetooth controller service (bluetooth).
+    #[arg(long, default_value_t = 1002)]
+    bluetooth_uid: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -124,6 +132,7 @@ enum Endpoint {
     Brightness,
     Sensors,
     Infrared,
+    Bluetooth,
 }
 
 /// The system bus, connected when first needed and again after a failure.
@@ -434,6 +443,7 @@ fn endpoint_of(path: &Path) -> Option<Endpoint> {
         "brightness.sock" => Some(Endpoint::Brightness),
         "sensors.sock" => Some(Endpoint::Sensors),
         "infrared.sock" => Some(Endpoint::Infrared),
+        "bluetooth.sock" => Some(Endpoint::Bluetooth),
         _ => None,
     }
 }
@@ -493,13 +503,16 @@ fn listeners(arguments: &Arguments) -> io::Result<Vec<(Endpoint, SeqPacketListen
         if let Some(path) = &arguments.infrared_socket {
             listeners.push((Endpoint::Infrared, bind(path)?));
         }
+        if let Some(path) = &arguments.bluetooth_socket {
+            listeners.push((Endpoint::Bluetooth, bind(path)?));
+        }
         return Ok(listeners);
     }
     let count: i32 = std::env::var("LISTEN_FDS")
         .ok()
         .and_then(|value| value.parse().ok())
-        .filter(|count| (1..=8).contains(count))
-        .ok_or_else(|| io::Error::other("devices needs one to eight activation sockets"))?;
+        .filter(|count| (1..=9).contains(count))
+        .ok_or_else(|| io::Error::other("devices needs one to nine activation sockets"))?;
     let mut listeners = Vec::new();
     for raw in 3..3 + count {
         // SAFETY: fcntl validates the inherited descriptor before we own it.
@@ -555,6 +568,7 @@ fn run(arguments: &Arguments) -> io::Result<()> {
     check_peer_uid_mapping(&mapping, arguments.brightness_uid)?;
     check_peer_uid_mapping(&mapping, arguments.sensors_uid)?;
     check_peer_uid_mapping(&mapping, arguments.infrared_uid)?;
+    check_peer_uid_mapping(&mapping, arguments.bluetooth_uid)?;
     end_on_request()?;
     let listeners = listeners(arguments)?;
     if listeners.is_empty() {
@@ -579,6 +593,7 @@ fn run(arguments: &Arguments) -> io::Result<()> {
             Endpoint::Brightness => arguments.brightness_uid,
             Endpoint::Sensors => arguments.sensors_uid,
             Endpoint::Infrared => arguments.infrared_uid,
+            Endpoint::Bluetooth => arguments.bluetooth_uid,
         };
         accepting.push(std::thread::spawn(move || -> io::Result<()> {
             loop {
@@ -617,6 +632,7 @@ fn run(arguments: &Arguments) -> io::Result<()> {
                         Endpoint::Brightness => brightness::serve(&Arc::new(socket), &bus),
                         Endpoint::Sensors => sensors::serve(&Arc::new(socket)),
                         Endpoint::Infrared => infrared::serve(&socket),
+                        Endpoint::Bluetooth => bluetooth::serve(&Arc::new(socket)),
                         _ => serve(&socket, endpoint, &haptics, &bus),
                     };
                     if let Err(error) = served {
@@ -745,6 +761,10 @@ mod tests {
         assert!(matches!(
             endpoint_of(Path::new("/run/user/1000/droidloom/infrared.sock")),
             Some(Endpoint::Infrared)
+        ));
+        assert!(matches!(
+            endpoint_of(Path::new("/run/user/1000/droidloom/bluetooth.sock")),
+            Some(Endpoint::Bluetooth)
         ));
         assert!(endpoint_of(Path::new("/run/user/1000/droidloom/audio.sock")).is_none());
     }

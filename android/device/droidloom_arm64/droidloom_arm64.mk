@@ -49,6 +49,7 @@ PRODUCT_PACKAGES += \
     android.hardware.gnss-service.droidloom \
     android.hardware.sensors-service.droidloom \
     android.hardware.ir-service.droidloom \
+    android.hardware.bluetooth-service.droidloom \
     android.hardware.camera.provider-service.droidloom \
     android.hardware.media.c2-service.droidloom \
     droidloom-authentication-service \
@@ -115,6 +116,10 @@ PRODUCT_COPY_FILES += \
 # SurfaceFlinger samples no screen luma for SystemUI (the host draws the bars)
 # and keeps no transaction trace.
 # The base names a default ringtone and notification sound, but no alarm.
+# Bluetooth is low energy only, over the host's BlueZ: the profiles of classic
+# Bluetooth and of its sound have nothing to run on and do not start. A base
+# whose product properties switch them on wins over this; the supervisor
+# overrides those as well.
 PRODUCT_VENDOR_PROPERTIES += \
     debug.graphics.game_default_frame_rate.disabled=true \
     ro.config.alarm_alert=Alarm_Classic.ogg \
@@ -144,4 +149,16 @@ PRODUCT_VENDOR_PROPERTIES += \
     dalvik.vm.heapsize=512m \
     dalvik.vm.heaptargetutilization=0.75 \
     dalvik.vm.heapminfree=512k \
-    dalvik.vm.heapmaxfree=8m
+    dalvik.vm.heapmaxfree=8m \
+    bluetooth.profile.a2dp.source.enabled=false \
+    bluetooth.profile.asha.central.enabled=false \
+    bluetooth.profile.avrcp.target.enabled=false \
+    bluetooth.profile.hfp.ag.enabled=false \
+    bluetooth.profile.hid.device.enabled=false \
+    bluetooth.profile.hid.host.enabled=false \
+    bluetooth.profile.map.server.enabled=false \
+    bluetooth.profile.mcp.server.enabled=false \
+    bluetooth.profile.opp.enabled=false \
+    bluetooth.profile.pan.nap.enabled=false \
+    bluetooth.profile.pan.panu.enabled=false \
+    bluetooth.profile.pbap.server.enabled=false

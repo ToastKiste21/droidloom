@@ -193,6 +193,24 @@ pub(crate) fn override_properties(original: &str, chosen: &[(&str, &str)]) -> St
     output
 }
 
+/// Android's Bluetooth is the host's, low energy only: the profiles of classic
+/// Bluetooth and its sound have nothing to run on. The base's product
+/// properties switch them on, and load after the vendor image's.
+pub(crate) const LOW_ENERGY_ONLY: [(&str, &str); 12] = [
+    ("bluetooth.profile.a2dp.source.enabled", "false"),
+    ("bluetooth.profile.asha.central.enabled", "false"),
+    ("bluetooth.profile.avrcp.target.enabled", "false"),
+    ("bluetooth.profile.hfp.ag.enabled", "false"),
+    ("bluetooth.profile.hid.device.enabled", "false"),
+    ("bluetooth.profile.hid.host.enabled", "false"),
+    ("bluetooth.profile.map.server.enabled", "false"),
+    ("bluetooth.profile.mcp.server.enabled", "false"),
+    ("bluetooth.profile.opp.enabled", "false"),
+    ("bluetooth.profile.pan.nap.enabled", "false"),
+    ("bluetooth.profile.pan.panu.enabled", "false"),
+    ("bluetooth.profile.pbap.server.enabled", "false"),
+];
+
 /// Immutable inputs required to construct one cell.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -812,6 +830,15 @@ mod tests {
         let result = GraphicsBackend::Forwarding.product_properties(input);
         assert_eq!(result, "ro.product.name=droidloom\nro.hardware.vulkan=droidloom\nro.hardware.egl=angle\n");
         assert_eq!(GraphicsBackend::Forwarding.product_properties(&result), result);
+    }
+
+    #[test]
+    fn classic_bluetooth_stays_off_over_the_base() {
+        let base = "bluetooth.profile.a2dp.source.enabled=true\nbluetooth.profile.gatt.enabled=true\n";
+        let result = override_properties(base, &LOW_ENERGY_ONLY);
+        assert!(!result.contains("a2dp.source.enabled=true"));
+        assert!(result.contains("bluetooth.profile.a2dp.source.enabled=false\n"));
+        assert!(result.contains("bluetooth.profile.gatt.enabled=true\n"));
     }
 
     #[test]

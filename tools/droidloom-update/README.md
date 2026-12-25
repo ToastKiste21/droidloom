@@ -88,7 +88,8 @@ configuration:
   microphone, the motion sensors and the standard phone software features.
   The XML explains why telephony, USB, NFC and biometrics are left out.
 - the SettingsProvider overlay keeps Bluetooth off on fresh data. Data created
-  before that overlay needs `settings put global bluetooth_on 0` once;
+  before that overlay needs `settings put global bluetooth_on 0` once. Switched
+  on, it is the host's low-energy Bluetooth through `droidloom-devices`;
 - the empty `android.hardware.droidloom_host_devices.xml` is where the
   supervisor declares the flash light, light sensor, step counter and infrared
   transmitter a host has;

@@ -2064,7 +2064,7 @@ fn create_private_dev(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
     }
     // Clipboard, notifications, media players and web links go to the presenter.
     // Audio, the GPU server and the device broker (haptics, camera,
-    // fingerprint, location, sensors, infrared) are separate user brokers. The audio broker's
+    // fingerprint, location, sensors, infrared, Bluetooth) are separate user brokers. The audio broker's
     // media volume and the device broker's brightness are framework-only
     // host channels. Their systemd-owned sockets
     // survive broker restarts, preserving the inodes bind-mounted into the
@@ -2084,6 +2084,7 @@ fn create_private_dev(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
         "location",
         "sensors",
         "infrared",
+        "bluetooth",
         "volume",
         "brightness",
     ] {
@@ -2108,6 +2109,7 @@ fn create_private_dev(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
                     | "location"
                     | "sensors"
                     | "infrared"
+                    | "bluetooth"
             ) {
                 root.join("dev/socket/droidloom").join(name)
             } else {
@@ -2585,6 +2587,7 @@ fn bind_product_properties(
     let properties = crate::identity::product_properties(&properties, identity);
     let properties = crate::app_properties::product_properties(&properties, identity);
     let properties = spec.graphics_backend.product_properties(&properties);
+    let properties = crate::override_properties(&properties, &crate::LOW_ENERGY_ONLY);
     // An image carries one default Vulkan driver per architecture: the x86_64
     // image's is RADV, so a cell on an Intel GPU loads ANV instead.
     let properties = match (

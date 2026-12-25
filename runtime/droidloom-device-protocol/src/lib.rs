@@ -23,6 +23,10 @@
 //! [`Message::TorchQuery`] and sets it with [`Message::TorchSet`], each with one
 //! reply. The light goes out with the connection that lit it.
 //!
+//! Bluetooth is a controller of the broker's own: after
+//! [`Message::BluetoothOpen`] and [`Message::BluetoothReady`] both sides send
+//! HCI packets as [`Message::BluetoothPacket`] until the connection ends.
+//!
 //! Credential prompts go the other way, from root's supervisor to the broker
 //! on their own socket: [`Message::CredentialAsk`] shows the host's sheet, the
 //! broker sends what the user typed as [`Message::CredentialSecret`] until the
@@ -60,6 +64,8 @@ pub const MAX_SATELLITES: usize = 128;
 pub const MAX_SENSORS: usize = 16;
 /// Most light and dark times in one infrared signal.
 pub const MAX_TIMES: usize = 2000;
+/// Longest HCI packet: more than either side's buffers take.
+pub const MAX_PACKET: usize = 1100;
 /// Largest record either side sends.
 pub const MAX_RECORD: usize = 8192;
 
@@ -107,6 +113,9 @@ const SENSORS_RATES: u32 = 114;
 const SENSORS_SAMPLES: u32 = 115;
 const INFRARED_SEND: u32 = 128;
 const INFRARED_SENT: u32 = 129;
+const BLUETOOTH_OPEN: u32 = 144;
+const BLUETOOTH_READY: u32 = 145;
+const BLUETOOTH_PACKET: u32 = 146;
 
 /// One step of a haptic pattern: `intensity` from 0 to 1 for `ms`; 0 is a pause.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -526,6 +535,17 @@ pub enum Message {
         /// The host sent it.
         sent: bool,
     },
+    /// Android's Bluetooth stack starts.
+    BluetoothOpen,
+    /// The broker's controller takes commands.
+    BluetoothReady,
+    /// An HCI packet, either way.
+    BluetoothPacket {
+        /// The H4 number of its kind: 1 command, 2 ACL data, 4 event.
+        kind: u8,
+        /// The packet after that number.
+        data: Vec<u8>,
+    },
 }
 
 /// A record that does not decode.
@@ -718,6 +738,13 @@ impl Reader<'_> {
         let (head, rest) = self.0.split_at_checked(length).ok_or(Invalid("short"))?;
         self.0 = rest;
         String::from_utf8(head.to_vec()).map_err(|_| Invalid("text not UTF-8"))
+    }
+    /// Everything left, `most` bytes at most.
+    fn rest(&mut self, most: usize) -> Result<Vec<u8>, Invalid> {
+        if self.0.len() > most {
+            return Err(Invalid("too long"));
+        }
+        Ok(std::mem::take(&mut self.0).to_vec())
     }
     fn secret(&mut self) -> Result<Vec<u8>, Invalid> {
         let length = usize::from(u16::from_le_bytes(self.take()?));
@@ -1023,6 +1050,16 @@ impl Message {
                 }
                 writer
             }
+            Message::BluetoothOpen => Writer::new(BLUETOOTH_OPEN),
+            Message::BluetoothReady => Writer::new(BLUETOOTH_READY),
+            Message::BluetoothPacket { kind, data } => {
+                let mut writer = Writer::new(BLUETOOTH_PACKET);
+                writer.u8(*kind);
+                writer
+                    .0
+                    .extend_from_slice(&data[..data.len().min(MAX_PACKET)]);
+                writer
+            }
             Message::InfraredSent { sent } => {
                 let mut writer = Writer::new(INFRARED_SENT);
                 writer.u8(u8::from(*sent));
@@ -1222,6 +1259,12 @@ impl Message {
                 }
                 Message::InfraredSend { carrier, pattern }
             }
+            BLUETOOTH_OPEN => Message::BluetoothOpen,
+            BLUETOOTH_READY => Message::BluetoothReady,
+            BLUETOOTH_PACKET => Message::BluetoothPacket {
+                kind: reader.u8()?,
+                data: reader.rest(MAX_PACKET)?,
+            },
             INFRARED_SENT => Message::InfraredSent {
                 sent: reader.u8()? != 0,
             },
@@ -1369,6 +1412,12 @@ mod tests {
                 pattern: vec![9000, 4500, 560],
             },
             Message::InfraredSent { sent: true },
+            Message::BluetoothOpen,
+            Message::BluetoothReady,
+            Message::BluetoothPacket {
+                kind: 1,
+                data: vec![0x03, 0x0c, 0x00],
+            },
         ]
         .into_iter()
         .chain(SCANS.map(Message::FingerprintScan))

@@ -1,5 +1,5 @@
 [Unit]
-Description=Droidloom host haptics, camera, fingerprint, location, brightness, motion sensor and infrared broker
+Description=Droidloom host haptics, camera, fingerprint, location, brightness, motion sensor, infrared and Bluetooth broker
 PartOf=droidloom.service
 Requires=droidloom-devices.socket
 

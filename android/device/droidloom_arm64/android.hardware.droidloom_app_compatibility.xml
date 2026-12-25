@@ -13,8 +13,9 @@
       no device behind one, Android's normal "absent or turned off" paths
       apply: motion sensors are those the host has, cameras are those the
       host's braun offers (none without it), location comes only from network
-      providers, and Bluetooth and Wi-Fi stay off (the SettingsProvider
-      overlay defaults Bluetooth off). The fingerprint
+      providers, and Wi-Fi stays off. Bluetooth starts off (the SettingsProvider
+      overlay) and is the host's low-energy Bluetooth once the user switches it
+      on: searches and connections, no sound. The fingerprint
       sensor is the host's fprintd reader; without one Android lists no
       sensor.
 
