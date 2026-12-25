@@ -1002,7 +1002,10 @@ const MESA_PATCHES: &[&str] = &[
 ];
 // Applied after them and left out of the shader cache identity: they only
 // touch Mali, and Adreno games must not compile their shaders again for them.
-const PANFROST_PATCHES: &[&str] = &["0042-mesa-panfrost-g78-g710.patch"];
+const PANFROST_PATCHES: &[&str] = &[
+    "0042-mesa-panfrost-g78-g710.patch",
+    "0048-mesa-panvk-valhall-v9.patch",
+];
 /// `work` holds what every product shares (the source projection journal,
 /// Mesa's source and Python modules, ccache and the host Mesa tools);
 /// `inputs` holds what the product's own inputs were prepared into.

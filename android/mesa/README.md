@@ -71,7 +71,10 @@ Runtime patches under `android/aosp-patches/`:
   change as the Moto's host Mesa (Phonewave recipe `mesa-denial`).
 - `0042-mesa-panfrost-g78-g710.patch`: model entries for the Mali-G78 (Pixel 6)
   and Mali-G710 (Pixel 7). It stays out of the shader cache identity, which
-  only Adreno drivers read.
+  only Adreno drivers read, as does the next one.
+- `0048-mesa-panvk-valhall-v9.patch`: PanVK on Valhall v9 with the job manager
+  (Mali-G57, G68, G77, G78), from Phonewave's `mesa-denial`, whose phones run
+  Denial and its apps on it. Not conformant: Vulkan 1.3, hardware level 0.
 
 Validate a new host using real Android allocations, raw DMA-BUF and native
 Android EGL imports, GPU rendering/readback, native fences and synchronized CPU
