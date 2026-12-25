@@ -66,6 +66,7 @@ impl Host {
             _credential_prompts: None,
             _diagnostics: None,
             _time_zone: None,
+            _nfc_pauses: None,
         }
     }
 

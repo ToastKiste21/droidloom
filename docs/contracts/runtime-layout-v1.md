@@ -183,6 +183,14 @@ A runtime package may bring a newer build of the HAL's library
 controller the supervisor binds it over the image's, read-only, if that is the
 very file it was made for. Otherwise, or when that fails, the image's stays.
 
+After a card that no app takes, Android's NFC service stops the search for a
+while. With a controller `droidloomd` shortens that at each start of Android,
+from 2 s to 400 ms for the first 20 cards after the screen turned on and from
+10 s to 2 s for those after them: `unknown_tag_polling_delay` (400),
+`unknown_tag_polling_delay_count_max` (20) and `unknown_tag_polling_delay_long`
+(2000) in `DeviceConfig`'s namespace `nfc`. Android keeps them, and the service
+reads them when it starts, so they may first count from the start after.
+
 The cell has no recovery system and no bootloader message block, so Android
 cannot erase itself. It does not try either: `droidloom-framework.rc` turns off
 RescueParty, which would restart Android and then ask for a factory reset when

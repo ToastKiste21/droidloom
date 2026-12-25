@@ -104,6 +104,9 @@ mod keep_running;
 #[path = "nfc_vibration.rs"]
 mod nfc_vibration;
 
+#[path = "nfc_pauses.rs"]
+mod nfc_pauses;
+
 use progress::{LOG_HINT, Reporter};
 
 /// Default root-owned lifecycle socket.
@@ -686,6 +689,8 @@ struct ActiveCell {
     _diagnostics: Option<host_lock::Watch>,
     /// Keeps Android's time zone on the host's.
     _time_zone: Option<time_zone::TimeZoneWatch>,
+    /// Shortens the pauses of Android's NFC service.
+    _nfc_pauses: Option<host_lock::Watch>,
 }
 impl ActiveCell {
     fn ready_init(&self, progress: &Reporter) -> Result<u32, ControlError> {
@@ -967,6 +972,7 @@ impl Daemon {
             _credential_prompts: credential_prompt::start(&spec),
             _diagnostics: diagnostics,
             _time_zone: time_zone::start(&spec),
+            _nfc_pauses: nfc_pauses::start(&spec),
         });
         self.last_exit = None;
         Ok(self.success(format!("started cell {}", spec.id())))
