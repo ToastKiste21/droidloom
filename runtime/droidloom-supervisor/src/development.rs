@@ -653,7 +653,10 @@ fn start_idmap_namespace(
     for (name, map) in [("uid_map", uid_map), ("gid_map", gid_map)] {
         if let Err(source) = fs::write(proc.join(name), map) {
             stop_idmap_namespace(&mut child)?;
-            return Err(io_error("map the shared folders' owner to Android's", source));
+            return Err(io_error(
+                "map the shared folders' owner to Android's",
+                source,
+            ));
         }
     }
     Ok(Some(child))
@@ -2267,10 +2270,14 @@ fn expose_v4l2_codec_devices(root: &Path) {
             match make_device_node(&target, "c", major, minor, "666") {
                 Ok(()) => {
                     dec_bound = true;
-                    eprintln!("droidloom-supervisor: video-codec: exposed V4L2 decoder /dev/{name}");
+                    eprintln!(
+                        "droidloom-supervisor: video-codec: exposed V4L2 decoder /dev/{name}"
+                    );
                 }
                 Err(error) => {
-                    eprintln!("droidloom-supervisor: failed to expose V4L2 decoder {name}: {error}");
+                    eprintln!(
+                        "droidloom-supervisor: failed to expose V4L2 decoder {name}: {error}"
+                    );
                 }
             }
         }
@@ -2279,10 +2286,14 @@ fn expose_v4l2_codec_devices(root: &Path) {
             match make_device_node(&target, "c", major, minor, "666") {
                 Ok(()) => {
                     enc_bound = true;
-                    eprintln!("droidloom-supervisor: video-codec: exposed V4L2 encoder /dev/{name}");
+                    eprintln!(
+                        "droidloom-supervisor: video-codec: exposed V4L2 encoder /dev/{name}"
+                    );
                 }
                 Err(error) => {
-                    eprintln!("droidloom-supervisor: failed to expose V4L2 encoder {name}: {error}");
+                    eprintln!(
+                        "droidloom-supervisor: failed to expose V4L2 encoder {name}: {error}"
+                    );
                 }
             }
         }
@@ -2574,8 +2585,10 @@ fn make_device_node(
 const BINDER_DEVICES: [&str; 3] = ["binder", "hwbinder", "vndbinder"];
 
 fn binderfs_available() -> bool {
-    fs::read_to_string("/proc/filesystems")
-        .is_ok_and(|text| text.lines().any(|line| line.trim_start_matches("nodev").trim() == "binder"))
+    fs::read_to_string("/proc/filesystems").is_ok_and(|text| {
+        text.lines()
+            .any(|line| line.trim_start_matches("nodev").trim() == "binder")
+    })
 }
 
 /// The number of a Binder device the driver made, on a kernel without binderfs
