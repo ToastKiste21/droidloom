@@ -245,7 +245,8 @@ time queued behind another request, stops waiting after 250 seconds. Service
 startup is a separate step bounded at 160 seconds; authentication prompts wait
 for your response.
 
-Stopping `droidloom.service` stops the lifecycle daemon directly. A pending
+Stopping `droidloom.service` stops the lifecycle daemon directly, while the
+window bridge still runs, so that Android can write its package lists. A pending
 Android readiness wait or framework reply is cancelled before cell teardown,
 so logout does not wait for its 120-second request deadline. Disconnecting a
 control client also cancels those waits; Android itself keeps running unless

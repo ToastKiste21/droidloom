@@ -23,6 +23,11 @@ ExecStart=/usr/bin/droidloom-wayland
 # The cell (droidloomd.service) runs at 300, so the kernel picks it first.
 OOMScoreAdjust=100
 ExecStartPost=/usr/bin/droidloomctl start --cell
+# Android writes its package lists before it goes. Without the window bridge its
+# core process ends first and the last changes are lost, so stop Android while
+# the bridge still runs. Signalling the daemon also cancels what it waits for;
+# where a closing session may not, ask the daemon.
+ExecStop=-/bin/sh -c '/usr/bin/systemctl stop droidloomd.service || exec /usr/bin/droidloomctl stop --cell'
 # The daemon owns cell teardown; signal it directly so busy RPCs can cancel.
 ExecStopPost=/usr/bin/systemctl stop droidloomd.service
 Restart=on-failure

@@ -224,6 +224,17 @@ fn host_presentation_is_ordinary_wayland_without_plugin_artifacts() {
     assert!(!service.contains("ExecStopPost=/usr/bin/droidloomctl stop"));
     assert!(service.contains("Wants=droidloom-applications.service"));
 
+    // Android goes while the window bridge still runs: without the bridge its
+    // core process ends before it wrote its package lists.
+    for unit in [
+        "packaging/systemd/user/droidloom.service",
+        "packaging/arch/droidloom.service",
+    ] {
+        let unit = fs::read_to_string(root.join(unit)).expect("read droidloom.service");
+        assert!(unit.lines().any(|line| line.starts_with("ExecStop=-")
+            && line.contains("systemctl stop droidloomd.service")));
+    }
+
     let cell_service = fs::read_to_string(root.join("packaging/systemd/system/droidloomd.service"))
         .expect("read cell service");
     assert!(cell_service.contains("OOMPolicy=continue"));
