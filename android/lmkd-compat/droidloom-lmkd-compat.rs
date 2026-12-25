@@ -6,20 +6,27 @@
 //! so this endpoint speaks the same protocol with a deliberately narrow
 //! policy:
 //!
-//! * It kills only cached processes (oom_score_adj 900 and above), the
-//!   largest first and one at a time. A visible app, a service, Android's own
-//!   daemons and every process outside the cell's PID namespace stay out of
-//!   reach.
-//! * It kills when the host's free swap drops below 10 %, checked whenever
-//!   memory stalls (PSI "some", 70 ms per 1 s window, as stock lmkd) and every
-//!   few seconds as the fallback without PSI, and on a complete stall alone
-//!   (PSI "full", 700 ms per 1 s window).
+//! * It kills only cached processes (oom_score_adj 900 and above), one at a
+//!   time: the one Android ranks last first, and of equals the one cached for
+//!   the longest time. The app somebody just left goes last. A visible app, a
+//!   service, Android's own daemons and every process outside the cell's PID
+//!   namespace stay out of reach.
+//! * It kills only while less than 25 % of the host's memory is available. Full
+//!   swap alone costs little: it is mostly pages nobody needs. With memory
+//!   short it kills when free swap is below 10 %, checked whenever memory
+//!   stalls (PSI "some", 70 ms per 1 s window, as stock lmkd) and every few
+//!   seconds as the fallback without PSI, and on a complete stall (PSI "full",
+//!   700 ms per 1 s window).
+//! * A second complete stall within 10 s calls for a kill whatever is available:
+//!   the host can stand still with memory left that it fails to reclaim.
 //! * A kill uses a pidfd, then process_mrelease, and the activity manager
 //!   learns of it (LMK_PROCKILL). A minimum interval, a per-minute budget and
 //!   a back-off per UID keep apps that restart from being killed in a loop.
 //! * It ranks the cell's processes for the host kernel's OOM killer: the
-//!   supervisor mounts a writable process view for lmkd alone, where Android's
-//!   score is written, never below the score the cell started with.
+//!   supervisor mounts a writable process view for lmkd alone. Android's own
+//!   processes (oom_score_adj below 0) keep the score the cell started with.
+//!   Apps are ranked clearly above it, in Android's order, so that the host
+//!   gives up every app before system_server, whose end restarts Android.
 //!
 //! Every decision is logged under the tag `lowmemorykiller`.
 //! `persist.vendor.droidloom.lmkd.mode`, overridden by
@@ -59,6 +66,11 @@ const OOM_SCORE_ADJ_MIN: i32 = -1000;
 const OOM_SCORE_ADJ_MAX: i32 = 1000;
 /// ProcessList's CACHED_APP_MIN_ADJ: Android needs nothing scored below it.
 const CACHED_APP_MIN_ADJ: i32 = 900;
+/// How far the host score of the most important app is above the cell's own. A
+/// process's size counts towards the host's choice as well, a thousandth of
+/// memory and swap per point: system_server, the largest process that must
+/// survive, stays below every app up to a tenth of both.
+const APP_SCORE_MARGIN: i32 = 100;
 
 const PSI_PATH: &str = "/proc/pressure/memory";
 const MEMINFO_PATH: &str = "/proc/meminfo";
@@ -68,6 +80,10 @@ const PSI_WINDOW_US: u32 = 1_000_000;
 const PSI_SOME_STALL_US: u32 = 70_000;
 const PSI_FULL_STALL_US: u32 = 700_000;
 const LOW_SWAP_PERCENT: u64 = 10;
+/// Below this share of the host's memory, memory counts as short.
+const LOW_AVAILABLE_PERCENT: u64 = 25;
+/// A complete stall this soon after another one is no passing hiccup.
+const REPEATED_STALL: Duration = Duration::from_secs(10);
 /// Below this the fallback check runs more often.
 const NEAR_LOW_SWAP_PERCENT: u64 = 20;
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
@@ -223,6 +239,7 @@ fn configured_mode() -> Mode {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct MemInfo {
+    mem_total_kb: u64,
     mem_available_kb: u64,
     swap_total_kb: u64,
     swap_free_kb: u64,
@@ -241,6 +258,7 @@ impl MemInfo {
                 continue;
             };
             let slot = match key {
+                "MemTotal:" => &mut info.mem_total_kb,
                 "MemAvailable:" => &mut info.mem_available_kb,
                 "SwapTotal:" => &mut info.swap_total_kb,
                 "SwapFree:" => &mut info.swap_free_kb,
@@ -249,7 +267,7 @@ impl MemInfo {
             *slot = value;
             seen += 1;
         }
-        (seen == 3).then_some(info)
+        (seen == 4).then_some(info)
     }
 
     fn swap_free_percent(&self) -> Option<u64> {
@@ -267,14 +285,23 @@ impl MemInfo {
                 < self.swap_total_kb.saturating_mul(LOW_SWAP_PERCENT)
     }
 
+    fn available_low(&self) -> bool {
+        self.mem_available_kb.saturating_mul(100)
+            < self.mem_total_kb.saturating_mul(LOW_AVAILABLE_PERCENT)
+    }
+
     fn describe(&self) -> String {
+        let available = format!(
+            "{} of {} MB available",
+            self.mem_available_kb / 1024,
+            self.mem_total_kb / 1024
+        );
         match self.swap_free_percent() {
             Some(percent) => format!(
-                "swap {percent}% of {} MB free, {} MB available",
-                self.swap_total_kb / 1024,
-                self.mem_available_kb / 1024
+                "swap {percent}% of {} MB free, {available}",
+                self.swap_total_kb / 1024
             ),
-            None => format!("no swap, {} MB available", self.mem_available_kb / 1024),
+            None => format!("no swap, {available}"),
         }
     }
 }
@@ -286,25 +313,36 @@ enum Trigger {
     Check,
 }
 
-/// Why this moment calls for a kill, if it does.
-fn kill_reason(trigger: Trigger, memory: &MemInfo) -> Option<String> {
-    match trigger {
-        Trigger::PsiFull => Some(format!(
-            "complete memory stall (PSI full {} ms per {} ms), {}",
+/// Why this moment calls for a kill, if it does. `stalled_before` is how long
+/// ago the previous complete stall was.
+fn kill_reason(
+    trigger: Trigger,
+    memory: &MemInfo,
+    stalled_before: Option<Duration>,
+) -> Option<String> {
+    let short = memory.available_low();
+    let why = match trigger {
+        Trigger::PsiFull if short => format!(
+            "complete memory stall (PSI full {} ms per {} ms)",
             PSI_FULL_STALL_US / 1000,
-            PSI_WINDOW_US / 1000,
-            memory.describe()
-        )),
-        Trigger::PsiSome if memory.swap_low() => Some(format!(
-            "memory stall (PSI some) and swap below {LOW_SWAP_PERCENT}%: {}",
-            memory.describe()
-        )),
-        Trigger::Check if memory.swap_low() => Some(format!(
-            "swap below {LOW_SWAP_PERCENT}%: {}",
-            memory.describe()
-        )),
-        Trigger::PsiSome | Trigger::Check => None,
-    }
+            PSI_WINDOW_US / 1000
+        ),
+        Trigger::PsiFull => {
+            let before = stalled_before.filter(|before| *before <= REPEATED_STALL)?;
+            format!(
+                "second complete memory stall (PSI full) within {} ms",
+                before.as_millis()
+            )
+        }
+        Trigger::PsiSome if short && memory.swap_low() => {
+            format!("memory stall (PSI some) and swap below {LOW_SWAP_PERCENT}%")
+        }
+        Trigger::Check if short && memory.swap_low() => {
+            format!("swap below {LOW_SWAP_PERCENT}%")
+        }
+        Trigger::PsiSome | Trigger::Check => return None,
+    };
+    Some(format!("{why}, {}", memory.describe()))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -312,13 +350,17 @@ struct Candidate {
     pid: i32,
     uid: u32,
     adj: i32,
+    /// How long Android has counted the process as cached.
+    cached_for: Duration,
     rss_kb: u64,
     swap_kb: u64,
     name: String,
 }
 
-/// The largest cached process whose UID was not killed just before; ties go
-/// to the less important one.
+/// The cached process Android needs least whose UID was not killed just before.
+/// Android's score rises with age, but the few cached processes a small device
+/// keeps often share one score: then the one cached first goes first, and only
+/// then the larger one.
 fn choose_victim(candidates: &[Candidate], backed_off: impl Fn(u32) -> bool) -> Option<usize> {
     candidates
         .iter()
@@ -331,17 +373,27 @@ fn choose_victim(candidates: &[Candidate], backed_off: impl Fn(u32) -> bool) -> 
         })
         .max_by_key(|(_, candidate)| {
             (
-                candidate.rss_kb.saturating_add(candidate.swap_kb),
                 candidate.adj,
+                candidate.cached_for,
+                candidate.rss_kb.saturating_add(candidate.swap_kb),
             )
         })
         .map(|(index, _)| index)
 }
 
-/// The host OOM score for Android's score: never below the cell's own.
+/// The host OOM score for Android's score. Android's own processes keep the
+/// cell's score, cached ones Android's, and the apps between them are spread
+/// over the scores from [`APP_SCORE_MARGIN`] above the cell's, in their order.
 fn host_score(adj: i32, floor: i32) -> i32 {
     let floor = floor.clamp(0, OOM_SCORE_ADJ_MAX);
-    adj.clamp(floor, OOM_SCORE_ADJ_MAX)
+    if adj < 0 {
+        return floor;
+    }
+    let apps = (floor + APP_SCORE_MARGIN).min(OOM_SCORE_ADJ_MAX);
+    if adj >= CACHED_APP_MIN_ADJ || apps >= CACHED_APP_MIN_ADJ {
+        return adj.clamp(apps, OOM_SCORE_ADJ_MAX);
+    }
+    apps + adj * (CACHED_APP_MIN_ADJ - apps) / CACHED_APP_MIN_ADJ
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -468,6 +520,21 @@ fn open_psi_monitor(path: &str, stall: &str, stall_us: u32) -> io::Result<PsiMon
     Err(last)
 }
 
+/// The microseconds in which every task stalled on memory at once, since boot.
+fn full_stall_total(text: &str) -> Option<u64> {
+    let line = text.lines().find(|line| line.starts_with("full "))?;
+    line.rsplit_once("total=")?.1.trim().parse().ok()
+}
+
+/// Whether an event of the "full" trigger stands for a stall. A new trigger with
+/// a 2 s window reports up to two that never happened (Linux 7.3).
+fn stall_happened(before: Option<u64>, now: Option<u64>) -> bool {
+    match (before, now) {
+        (Some(before), Some(now)) => now.saturating_sub(before) >= u64::from(PSI_FULL_STALL_US) / 2,
+        _ => true,
+    }
+}
+
 /// Writes Android's process scores where the host's OOM killer reads them.
 struct HostRanking {
     view: Option<OwnedFd>,
@@ -556,6 +623,12 @@ impl HostRanking {
     fn forget(&mut self, pid: i32) {
         self.written.remove(&pid);
     }
+}
+
+fn read_full_stall_total() -> Option<u64> {
+    fs::read_to_string(env_path("DROIDLOOM_LMKD_PRESSURE", PSI_PATH))
+        .ok()
+        .and_then(|text| full_stall_total(&text))
 }
 
 /// Own oom_score_adj, inherited from the cell, as the floor for its processes.
@@ -733,6 +806,14 @@ struct Client {
 struct Registered {
     uid: u32,
     adj: i32,
+    /// When Android began to count it as cached; none while it does not.
+    cached_since: Option<Instant>,
+}
+
+/// Since when a process with score `adj` is cached. A new score among the cached
+/// ones only reflects that others came and went.
+fn cached_since(adj: i32, before: Option<Instant>, now: Instant) -> Option<Instant> {
+    (adj >= CACHED_APP_MIN_ADJ).then(|| before.unwrap_or(now))
 }
 
 struct Kill {
@@ -751,6 +832,9 @@ struct Lmkd {
     booted: bool,
     pending: Option<Kill>,
     last_kill: Option<Instant>,
+    last_full_stall: Option<Instant>,
+    /// The host's counter of complete stalls at the last event, or at the start.
+    full_stall_total: Option<u64>,
     recent_kills: VecDeque<Instant>,
     backed_off: HashMap<u32, Instant>,
     kills_by_adj: HashMap<i32, u32>,
@@ -851,6 +935,8 @@ impl Lmkd {
             booted: false,
             pending: None,
             last_kill: None,
+            last_full_stall: None,
+            full_stall_total: read_full_stall_total(),
             recent_kills: VecDeque::new(),
             backed_off: HashMap::new(),
             kills_by_adj: HashMap::new(),
@@ -897,11 +983,16 @@ impl Lmkd {
                 Err(_) => return,
             }
         }
+        let before = self
+            .processes
+            .get(&request.pid)
+            .and_then(|process| process.cached_since);
         self.processes.insert(
             request.pid,
             Registered {
                 uid: request.uid,
                 adj: request.adj,
+                cached_since: cached_since(request.adj, before, Instant::now()),
             },
         );
         if !request.lmkd_only {
@@ -1059,14 +1150,18 @@ impl Lmkd {
     }
 
     fn candidates(&mut self) -> Vec<Candidate> {
-        let cached: Vec<(i32, u32, i32)> = self
+        let now = Instant::now();
+        let cached: Vec<(i32, u32, i32, Duration)> = self
             .processes
             .iter()
-            .filter(|(_, process)| process.adj >= CACHED_APP_MIN_ADJ)
-            .map(|(pid, process)| (*pid, process.uid, process.adj))
+            .filter_map(|(pid, process)| {
+                let since = process.cached_since?;
+                let cached_for = now.saturating_duration_since(since);
+                Some((*pid, process.uid, process.adj, cached_for))
+            })
             .collect();
         let mut candidates = Vec::new();
-        for (pid, uid, adj) in cached {
+        for (pid, uid, adj, cached_for) in cached {
             match read_status(pid) {
                 Ok(status) if status.tgid == Some(pid) && status.uid == Some(uid) => {
                     // Kernel threads and zombies have no VmRSS.
@@ -1077,6 +1172,7 @@ impl Lmkd {
                         pid,
                         uid,
                         adj,
+                        cached_for,
                         rss_kb,
                         swap_kb: status.swap_kb.unwrap_or(0),
                         name: process_name(pid, &status),
@@ -1090,6 +1186,18 @@ impl Lmkd {
     }
 
     fn evaluate(&mut self, trigger: Trigger, now: Instant) {
+        let mut stalled_before = None;
+        if trigger == Trigger::PsiFull {
+            let total = read_full_stall_total();
+            let before = std::mem::replace(&mut self.full_stall_total, total);
+            if !stall_happened(before, total) {
+                return;
+            }
+            stalled_before = self
+                .last_full_stall
+                .replace(now)
+                .map(|at| now.saturating_duration_since(at));
+        }
         self.update_mode();
         if self.mode == Mode::Off {
             return;
@@ -1113,7 +1221,20 @@ impl Lmkd {
             } else {
                 CHECK_INTERVAL
             };
-        let Some(reason) = kill_reason(trigger, &memory) else {
+        let Some(reason) = kill_reason(trigger, &memory, stalled_before) else {
+            // Swap that is merely full is not worth a line every few seconds,
+            // but which stalls were let pass is.
+            if trigger == Trigger::PsiFull {
+                let message = format!(
+                    "complete memory stall with memory left, no kill unless it repeats within {} s: {}",
+                    REPEATED_STALL.as_secs(),
+                    memory.describe()
+                );
+                self.quiet("stall", now, &message);
+            } else if memory.swap_low() {
+                let message = format!("swap is low but memory is not: {}", memory.describe());
+                self.quiet("swap", now, &message);
+            }
             return;
         };
         if !self.booted() {
@@ -1164,8 +1285,14 @@ impl Lmkd {
         };
         let victim = candidates[index].clone();
         let summary = format!(
-            "'{}' ({}), uid {}, oom_score_adj {} to free {}kB rss, {}kB swap; reason: {reason}",
-            victim.name, victim.pid, victim.uid, victim.adj, victim.rss_kb, victim.swap_kb
+            "'{}' ({}), uid {}, oom_score_adj {} to free {}kB rss, {}kB swap, cached for {} s; reason: {reason}",
+            victim.name,
+            victim.pid,
+            victim.uid,
+            victim.adj,
+            victim.rss_kb,
+            victim.swap_kb,
+            victim.cached_for.as_secs()
         );
         self.last_kill = Some(now);
         self.recent_kills.push_back(now);
@@ -1394,6 +1521,7 @@ mod tests {
             pid,
             uid,
             adj,
+            cached_for: Duration::ZERO,
             rss_kb,
             swap_kb,
             name: format!("p{pid}"),
@@ -1496,16 +1624,25 @@ mod tests {
                     MemAvailable:     858000 kB\nSwapTotal:       1807000 kB\n\
                     SwapFree:            236 kB\n";
         let memory = MemInfo::parse(text).unwrap();
+        assert_eq!(memory.mem_total_kb, 3_614_004);
         assert_eq!(memory.swap_free_kb, 236);
         assert_eq!(memory.swap_free_percent(), Some(0));
         assert!(memory.swap_low());
+        assert!(memory.available_low());
         assert_eq!(MemInfo::parse("MemTotal: 1 kB\n"), None);
         let roomy = MemInfo {
-            mem_available_kb: 1,
+            mem_total_kb: 1000,
+            mem_available_kb: 250,
             swap_total_kb: 1000,
             swap_free_kb: 100,
         };
         assert!(!roomy.swap_low());
+        assert!(!roomy.available_low());
+        assert!(MemInfo {
+            mem_available_kb: 249,
+            ..roomy
+        }
+        .available_low());
         assert!(MemInfo {
             swap_free_kb: 99,
             ..roomy
@@ -1520,57 +1657,158 @@ mod tests {
         assert_eq!(no_swap.swap_free_percent(), None);
     }
 
-    #[test]
-    fn kills_only_under_pressure() {
-        let low = MemInfo {
-            mem_available_kb: 500_000,
-            swap_total_kb: 1_000_000,
-            swap_free_kb: 50_000,
-        };
-        let fine = MemInfo {
-            swap_free_kb: 500_000,
-            ..low
-        };
-        assert_eq!(kill_reason(Trigger::Check, &fine), None);
-        assert_eq!(kill_reason(Trigger::PsiSome, &fine), None);
-        assert!(kill_reason(Trigger::PsiFull, &fine).is_some());
-        assert!(kill_reason(Trigger::Check, &low).is_some());
-        assert!(kill_reason(Trigger::PsiSome, &low).is_some());
+    /// opal: 3.5 GB of memory, 1.7 GB of zram.
+    fn opal(available_mb: u64, swap_free_percent: u64) -> MemInfo {
+        MemInfo {
+            mem_total_kb: 3_614_004,
+            mem_available_kb: available_mb * 1024,
+            swap_total_kb: 1_807_000,
+            swap_free_kb: 1_807_000 * swap_free_percent / 100,
+        }
     }
 
     #[test]
-    fn chooses_the_largest_cached_process_only() {
+    fn kills_only_while_memory_is_short() {
+        let kills = |trigger, memory: MemInfo| kill_reason(trigger, &memory, None).is_some();
+        // 882 MB are 25 % there. Full swap with 934 to 1719 MB available, as
+        // after every start of the phone, kills nothing.
+        for available in [934, 1238, 1463, 1719] {
+            for trigger in [Trigger::Check, Trigger::PsiSome, Trigger::PsiFull] {
+                assert!(!kills(trigger, opal(available, 0)));
+            }
+        }
+        assert!(kills(Trigger::Check, opal(746, 9)));
+        assert!(kills(Trigger::PsiSome, opal(746, 9)));
+        // Short memory with swap left is what swap is for.
+        assert!(!kills(Trigger::Check, opal(746, 40)));
+        assert!(!kills(Trigger::PsiSome, opal(746, 40)));
+        assert!(kills(Trigger::PsiFull, opal(746, 40)));
+    }
+
+    #[test]
+    fn a_second_complete_stall_kills_with_memory_left() {
+        let after = |seconds| {
+            kill_reason(
+                Trigger::PsiFull,
+                &opal(1502, 60),
+                Some(Duration::from_secs(seconds)),
+            )
+        };
+        assert!(after(1).unwrap().contains("within 1000 ms"));
+        assert!(after(10).is_some());
+        assert_eq!(after(11), None);
+        // Only complete stalls count.
+        for trigger in [Trigger::Check, Trigger::PsiSome] {
+            assert_eq!(
+                kill_reason(trigger, &opal(1502, 0), Some(Duration::from_secs(1))),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn a_stall_that_never_happened_is_no_stall() {
+        let pressure = "some avg10=0.00 avg60=0.10 avg300=0.02 total=936637211\n\
+                        full avg10=0.00 avg60=0.09 avg300=0.01 total=911353935\n";
+        assert_eq!(full_stall_total(pressure), Some(911_353_935));
+        assert_eq!(full_stall_total("some avg10=0.00 total=1\n"), None);
+        assert!(!stall_happened(Some(1000), Some(1622)));
+        assert!(stall_happened(Some(1000), Some(701_000)));
+        // Without the counter the kernel's word counts.
+        assert!(stall_happened(None, Some(5)));
+        assert!(stall_happened(Some(5), None));
+    }
+
+    #[test]
+    fn chooses_the_oldest_cached_process_only() {
         let candidates = [
             candidate(10, 10010, 0, 900_000, 0),
             candidate(11, 10011, 899, 800_000, 0),
             candidate(12, 10012, 900, 40_000, 10_000),
-            candidate(13, 10013, 999, 30_000, 30_000),
+            candidate(13, 10013, 999, 3_000, 3_000),
             candidate(14, 10014, 950, 10_000, 0),
             candidate(1, 0, 999, 900_000, 0),
         ];
         assert_eq!(choose_victim(&candidates, |_| false), Some(3));
-        assert_eq!(choose_victim(&candidates, |uid| uid == 10013), Some(2));
+        assert_eq!(choose_victim(&candidates, |uid| uid == 10013), Some(4));
         assert_eq!(
-            choose_victim(&candidates, |uid| uid == 10013 || uid == 10012),
-            Some(4)
+            choose_victim(&candidates, |uid| uid == 10013 || uid == 10014),
+            Some(2)
         );
         assert_eq!(choose_victim(&candidates[..2], |_| false), None);
-        let tie = [
-            candidate(20, 10020, 905, 10, 0),
-            candidate(21, 10021, 990, 10, 0),
+    }
+
+    #[test]
+    fn of_equal_scores_the_first_cached_goes_first() {
+        let cached = |pid, adj, seconds, rss_kb| Candidate {
+            cached_for: Duration::from_secs(seconds),
+            ..candidate(pid, 10_000 + pid as u32, adj, rss_kb, 0)
+        };
+        // The browser somebody just left is the largest and goes last.
+        let equal = [
+            cached(20, 905, 3, 236_000),
+            cached(21, 905, 600, 113_000),
+            cached(22, 905, 90, 123_000),
         ];
+        assert_eq!(choose_victim(&equal, |_| false), Some(1));
+        assert_eq!(choose_victim(&equal, |uid| uid == 10_021), Some(2));
+        assert_eq!(
+            choose_victim(&equal, |uid| uid == 10_021 || uid == 10_022),
+            Some(0)
+        );
+        // 24 December, 13:21, on the phone: Nextcloud (905) went first and
+        // Aurora (995), Gallery (955) and VLC (999) after it.
+        let phone = [
+            cached(30, 905, 30, 190_000),
+            cached(31, 999, 500, 60_000),
+            cached(32, 995, 480, 80_000),
+            cached(33, 955, 450, 70_000),
+        ];
+        assert_eq!(choose_victim(&phone, |_| false), Some(1));
+        // Cached at the same moment, the larger one.
+        let tie = [cached(40, 905, 5, 10), cached(41, 905, 5, 20)];
         assert_eq!(choose_victim(&tie, |_| false), Some(1));
     }
 
     #[test]
-    fn host_scores_never_drop_below_the_cell() {
-        assert_eq!(host_score(-1000, 0), 0);
-        assert_eq!(host_score(-900, 300), 300);
-        assert_eq!(host_score(0, 300), 300);
-        assert_eq!(host_score(600, 300), 600);
-        assert_eq!(host_score(955, 300), 955);
+    fn a_process_stays_cached_until_android_needs_it() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(5);
+        let first = cached_since(905, None, start);
+        assert_eq!(first, Some(start));
+        assert_eq!(cached_since(915, first, later), Some(start));
+        assert_eq!(cached_since(0, first, later), None);
+        assert_eq!(cached_since(905, None, later), Some(later));
+    }
+
+    #[test]
+    fn the_host_gives_up_every_app_before_android_itself() {
+        // system_server, persistent apps and native daemons.
+        for adj in [-1000, -900, -800, -700, -1] {
+            assert_eq!(host_score(adj, 300), 300);
+            assert_eq!(host_score(adj, 0), 0);
+        }
+        assert_eq!(host_score(0, 300), 400);
+        assert_eq!(host_score(0, 0), 100);
+        // Cached processes keep Android's score.
+        assert_eq!(host_score(905, 300), 905);
         assert_eq!(host_score(1000, 300), 1000);
         assert_eq!(host_score(5000, -500), 1000);
+        // The order never changes, whatever the cell started with.
+        for floor in [-500, 0, 300, 799, 850, 1000] {
+            let scores: Vec<i32> = (-1000..=1000).map(|adj| host_score(adj, floor)).collect();
+            assert!(scores.windows(2).all(|pair| pair[0] <= pair[1]), "{floor}");
+            assert!(scores
+                .iter()
+                .all(|score| (floor.max(0)..=1000).contains(score)));
+        }
+        // opal: points for size (kB) and score, as the kernel counts them.
+        let total_kb = 3_614_004 + 1_807_000;
+        let points = |adj: i32, size_kb: i32| size_kb + host_score(adj, 300) * (total_kb / 1000);
+        let system_server = points(-900, 310_000);
+        for (adj, size_kb) in [(0, 60_000), (100, 110_000), (200, 100_000), (905, 100_000)] {
+            assert!(points(adj, size_kb) > system_server, "{adj}");
+        }
     }
 
     #[test]
