@@ -654,6 +654,17 @@ except a listed app's away from Denial, as on Hyprland's hidden workspaces.
 On Denial a window is suspended only when minimized or under the lock
 screen, and the task stops all the same.
 
+`nfc` and `set_nfc` (`enabled`) read and turn Android's own NFC switch, which
+Android keeps across restarts. Both answer in `nfc`: `{"state": ...}` with
+`absent` (neither `/dev/st21nfc` nor `/etc/droidloom/nfc` on the host),
+`android_off` (no cell, or still starting), `off`, `on`, or `error` with a
+`reason`: `no_controller` (set up, but the driver offers none), `not_set_up`,
+`restart_android` (Android started without the controller) or `no_answer` from
+Android's NFC service. `nfc` succeeds in every state and never waits for Android
+to start; `set_nfc` fails in any state but `off` and `on`. Android switches in
+the background, so `set_nfc` often answers the old state and the client asks
+again.
+
 Boot waiting is bounded at 120 seconds, with short timeouts on readiness probes.
 Native framework replies have a 120-second deadline. Package-manager commands
 use 110 seconds. Timed-out subprocess groups receive

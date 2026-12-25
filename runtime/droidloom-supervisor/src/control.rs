@@ -67,6 +67,13 @@ mod credential_prompt;
 #[path = "ui_mode.rs"]
 mod ui_mode;
 
+#[path = "android_command.rs"]
+mod android_command;
+
+#[path = "nfc.rs"]
+mod nfc;
+pub use nfc::{NfcProblem, NfcState};
+
 #[path = "time_zone.rs"]
 mod time_zone;
 
@@ -273,6 +280,13 @@ pub enum ControlRequest {
     SetAccentColor {
         /// 24-bit sRGB color (`0x000000..=0xFFFFFF`).
         srgb: u32,
+    },
+    /// Read what NFC in Android does. Answered without waiting for Android.
+    Nfc,
+    /// Turn NFC in Android on or off, where it can be used.
+    SetNfc {
+        /// On when true.
+        enabled: bool,
     },
     /// Read the OpenGL driver games start with.
     GamesDriver,
@@ -535,6 +549,9 @@ pub struct ControlResponse {
     /// How apps draw.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renderer: Option<RendererState>,
+    /// What NFC in Android does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nfc: Option<NfcState>,
 }
 
 impl ControlResponse {
@@ -560,6 +577,7 @@ impl ControlResponse {
             display: None,
             games_driver: None,
             renderer: None,
+            nfc: None,
         }
     }
 }
@@ -625,6 +643,17 @@ impl ActiveCell {
         self.ready_init.set(Some(pid));
         self.keep_app_list(true);
         Ok(pid)
+    }
+
+    /// Android's init once Android is ready; `None` while it still starts.
+    fn ready_now(&self) -> Result<Option<u32>, ControlError> {
+        if self.ready_init.get().is_none()
+            && let (Some(pid), None) = android_boot_snapshot(&self.spec)?
+        {
+            self.ready_init.set(Some(pid));
+            self.keep_app_list(true);
+        }
+        Ok(self.ready_init.get())
     }
 
     /// Android has read its list of apps in this boot, so it is worth keeping.
@@ -797,6 +826,8 @@ impl Daemon {
             ControlRequest::SetDpi { spec, dpi } => self.set_dpi(peer_uid, &spec, dpi),
             ControlRequest::SetNightMode { night } => self.set_night_mode(peer_uid, night),
             ControlRequest::SetAccentColor { srgb } => self.set_accent_color(peer_uid, srgb),
+            ControlRequest::Nfc => self.nfc(peer_uid),
+            ControlRequest::SetNfc { enabled } => self.set_nfc(peer_uid, enabled),
             ControlRequest::GamesDriver => self.games_driver(peer_uid),
             ControlRequest::SetGamesDriver { driver } => self.set_games_driver(peer_uid, driver),
             ControlRequest::Renderer => self.renderer(peer_uid),
@@ -1151,6 +1182,7 @@ impl Daemon {
             display: None,
             games_driver: None,
             renderer: None,
+            nfc: None,
         })
     }
 
@@ -1189,6 +1221,7 @@ impl Daemon {
             display: None,
             games_driver: None,
             renderer: None,
+            nfc: None,
         })
     }
 
@@ -1266,6 +1299,7 @@ impl Daemon {
             display: None,
             games_driver: None,
             renderer: None,
+            nfc: None,
         })
     }
 
@@ -1616,6 +1650,7 @@ impl Daemon {
             display: None,
             games_driver: None,
             renderer: None,
+            nfc: None,
         })
     }
 
@@ -1644,6 +1679,37 @@ impl Daemon {
             &serde_json::json!({ "user": 0, "srgb": srgb }),
         )?;
         Ok(self.success(format!("Android accent color updated ({reply})")))
+    }
+
+    /// Android's init when Android is ready, for requests that do not wait: the
+    /// daemon answers one at a time, and a start can take minutes.
+    fn ready_android(&self, peer_uid: u32) -> Result<Option<u32>, ControlError> {
+        let Some(active) = &self.active else {
+            return Ok(None);
+        };
+        authorize_uid(peer_uid, active.spec.host_uid)?;
+        active.ready_now()
+    }
+
+    fn nfc(&self, peer_uid: u32) -> Result<ControlResponse, ControlError> {
+        let state = nfc::read(self.ready_android(peer_uid)?);
+        Ok(self.nfc_response(state))
+    }
+
+    fn set_nfc(&self, peer_uid: u32, enabled: bool) -> Result<ControlResponse, ControlError> {
+        let android = self.ready_android(peer_uid)?;
+        match (android, nfc::read(android)) {
+            (Some(init), NfcState::On | NfcState::Off) => nfc::set(init, enabled)?,
+            (_, state) => return Err(ControlError::Invalid(state.message().into())),
+        }
+        // Often still the old state: the client asks again.
+        Ok(self.nfc_response(nfc::read(android)))
+    }
+
+    fn nfc_response(&self, state: NfcState) -> ControlResponse {
+        let mut response = self.success(state.message());
+        response.nfc = Some(state);
+        response
     }
 
     fn games_driver(&self, peer_uid: u32) -> Result<ControlResponse, ControlError> {
@@ -2743,6 +2809,7 @@ mod tests {
                         display: None,
                         games_driver: None,
                         renderer: None,
+                        nfc: None,
                     },
                 )
                 .unwrap();
@@ -2883,6 +2950,11 @@ mod tests {
             );
         }
         assert_eq!(parse(r#"{"command":"display"}"#), ControlRequest::Display);
+        assert_eq!(parse(r#"{"command":"nfc"}"#), ControlRequest::Nfc);
+        assert_eq!(
+            parse(r#"{"command":"set_nfc","enabled":true}"#),
+            ControlRequest::SetNfc { enabled: true }
+        );
         let display = DisplayDensity {
             dpi: 360,
             initial_dpi: 408,
@@ -3151,6 +3223,16 @@ mod tests {
         assert!(!install.ok);
         assert!(install.message.contains("not running"));
         assert!(found_stopped(&Ok(install)));
+        // What NFC does has an answer without Android; there is no switch.
+        let nfc = request(&socket, &ControlRequest::Nfc).unwrap();
+        assert!(nfc.ok);
+        assert!(matches!(
+            nfc.nfc,
+            Some(NfcState::Absent | NfcState::AndroidOff)
+        ));
+        let switch = request(&socket, &ControlRequest::SetNfc { enabled: true }).unwrap();
+        assert!(!switch.ok);
+        assert_eq!(switch.nfc, None);
         // A cancelled report does not stop the daemon, nor start a cold cell.
         let diagnostics = ControlRequest::Diagnostics {
             package: None,

@@ -2441,10 +2441,14 @@ fn bind_host_device_features(spec: &CellSpec, root: &Path) -> Result<(), Develop
 }
 
 /// ST's raw NCI device, where the host's driver found a chip that answers.
-const NFC_CONTROLLER: &str = "/dev/st21nfc";
+pub(crate) const NFC_CONTROLLER: &str = "/dev/st21nfc";
+/// The same device below Android's root.
+pub(crate) const ANDROID_NFC_CONTROLLER: &str = "dev/st21nfc";
+/// Android's declaration of NFC, below its root.
+pub(crate) const NFC_FEATURES: &str = "vendor/etc/permissions/droidloom-nfc.xml";
 /// Android uses the controller only with this file on the host, so that loading
 /// the driver alone changes nothing in Android.
-const NFC_SWITCH: &str = "/etc/droidloom/nfc";
+pub(crate) const NFC_SWITCH: &str = "/etc/droidloom/nfc";
 /// With this file on the host Android may also act as a contactless card.
 const NFC_CARD_EMULATION: &str = "/etc/droidloom/nfc-card-emulation";
 /// Android's `nfc` user.
@@ -2463,7 +2467,7 @@ fn expose_nfc_controller(root: &Path) {
     else {
         return;
     };
-    let target = root.join("dev/st21nfc");
+    let target = root.join(ANDROID_NFC_CONTROLLER);
     if let Err(error) = make_device_node(&target, "c", major, minor, "600")
         .and_then(|()| set_owner(&target, NFC_UID, NFC_UID))
     {
@@ -2473,7 +2477,7 @@ fn expose_nfc_controller(root: &Path) {
 }
 
 /// The features Android declares with an NFC controller.
-fn nfc_features(card_emulation: bool) -> String {
+pub(crate) fn nfc_features(card_emulation: bool) -> String {
     let mut names = vec!["android.hardware.nfc", "android.hardware.nfc.any"];
     if card_emulation {
         names.push("android.hardware.nfc.hce");
@@ -2489,8 +2493,8 @@ fn nfc_features(card_emulation: bool) -> String {
 /// empty file the image has in their place. Without them Android runs no NFC
 /// process, which would otherwise wait for a chip that is not there.
 fn bind_nfc_features(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentError> {
-    let target = root.join("vendor/etc/permissions/droidloom-nfc.xml");
-    if !target.is_file() || !root.join("dev/st21nfc").exists() {
+    let target = root.join(NFC_FEATURES);
+    if !target.is_file() || !root.join(ANDROID_NFC_CONTROLLER).exists() {
         return Ok(());
     }
     let source = spec.runtime_dir.entry(Entry::Nfc);
