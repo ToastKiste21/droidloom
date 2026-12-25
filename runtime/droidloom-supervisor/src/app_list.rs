@@ -7,7 +7,7 @@
 //!   newest good copy, ends the boot when there is none and leaves [`LOST`] for
 //!   the host. Apps a readable list does not name are moved below [`SET_ASIDE`].
 //! * The host keeps copies of its own in [`KEPT`], outside Android's storage,
-//!   once Android has read the list in a boot and again after a clean stop. It
+//!   once Android has read the list in a boot and again when Android ends. It
 //!   looks at the list before Android starts. When every copy is damaged, it
 //!   gives Android the kept one as the last it tries; without one, Android does
 //!   not start. The host never deletes or replaces a list Android might read.
