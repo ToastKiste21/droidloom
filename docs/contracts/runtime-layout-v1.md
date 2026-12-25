@@ -343,7 +343,7 @@ card the chip found while Android searches, not while the phone acts as one and
 not for a reader's field. A card that stays is said once. Presence checks, a
 reader app that starts over and Android's pauses between searches activate it
 again and again; it counts as gone once the chip searched for a second in all
-without finding one. The broker then vibrates for 90 ms through hapticd, unless
+without finding one, or for 400 ms after such a pause. The broker then vibrates for 90 ms through hapticd, unless
 the user turned that off (`set_nfc_vibration` below). Android's NFC service
 vibrates for 200 ms itself when an app takes the card; the broker leaves out a
 single vibration of that length in the two seconds after its own. It cannot

@@ -99,10 +99,10 @@ index 713eb25..1dc2146 100644
    if (!inst->bufferData) {
 diff --git a/st21nfc/include/card_arrival.h b/st21nfc/include/card_arrival.h
 new file mode 100644
-index 0000000..08d83cd
+index 0000000..3aa968a
 --- /dev/null
 +++ b/st21nfc/include/card_arrival.h
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,122 @@
 +/* SPDX-License-Identifier: GPL-3.0-or-later */
 +#ifndef ST21NFC_CARD_ARRIVAL_H_
 +#define ST21NFC_CARD_ARRIVAL_H_
@@ -119,11 +119,17 @@ index 0000000..08d83cd
 +// a pause. So it counts as gone only when the chip searched for kAwayMs in all
 +// without finding one. While the chip does not search nobody can tell, and the
 +// card is taken to be still there.
++//
++// Android pauses the search after each card that no app takes. Someone who
++// holds a card to the phone again and again is mostly gone during the pause, so
++// after one kAwayAfterPauseMs is enough. A card that stays is found in the
++// first round.
 +class CardArrival {
 + public:
 +  // Two rounds of the search, which starts anew every 500 ms, and five of a
 +  // reader app's.
 +  static constexpr uint64_t kAwayMs = 1000;
++  static constexpr uint64_t kAwayAfterPauseMs = 400;
 +  // A search that ends sooner may have missed a card that is there.
 +  static constexpr uint64_t kOneRoundMs = 100;
 +
@@ -139,6 +145,7 @@ index 0000000..08d83cd
 +      for (size_t i = 4; i + 2 < len; i += 2 + m[i + 1]) {
 +        if (m[i] == 0x02 && m[i + 1] == 1) allowed_ = m[i + 2] & 0x01;
 +      }
++      paused_ |= !allowed_;
 +    } else if (m[0] == 0x21 && m[1] == 0x03) {  // RF_DISCOVER_CMD
 +      polls_ = false;
 +      for (size_t i = 4; i + 1 < len; i += 2) polls_ |= !Listens(m[i]);
@@ -174,8 +181,10 @@ index 0000000..08d83cd
 +    }
 +    Update(now_ms);
 +    if (!card) return false;
-+    const bool newly = !present_ || searched_ms_ >= kAwayMs;
++    const bool newly =
++        !present_ || searched_ms_ >= (paused_ ? kAwayAfterPauseMs : kAwayMs);
 +    present_ = true;
++    paused_ = false;
 +    searched_ms_ = 0;
 +    return newly;
 +  }
@@ -209,6 +218,8 @@ index 0000000..08d83cd
 +  uint64_t since_ms_ = 0;
 +  // How long it searched since the last card.
 +  uint64_t searched_ms_ = 0;
++  // Android forbade the search since then.
++  bool paused_ = false;
 +  // A card came and is not known to be gone.
 +  bool present_ = false;
 +};
@@ -216,10 +227,10 @@ index 0000000..08d83cd
 +#endif  // ST21NFC_CARD_ARRIVAL_H_
 diff --git a/st21nfc/tests/card_arrival_test.cc b/st21nfc/tests/card_arrival_test.cc
 new file mode 100644
-index 0000000..1348322
+index 0000000..5269fc9
 --- /dev/null
 +++ b/st21nfc/tests/card_arrival_test.cc
-@@ -0,0 +1,384 @@
+@@ -0,0 +1,476 @@
 +/* SPDX-License-Identifier: GPL-3.0-or-later */
 +
 +// Replays the NCI traffic of Android's stack (libnfc-nci) with made-up cards
@@ -285,6 +296,28 @@ index 0000000..1348322
 +    Get({0x00, 0x00, 0x03, 0x61, 0x05, 0x00});  // data, not a notification
 +  }
 +
++  // Someone holds a card to the phone for `on` ms, takes it away for `off` ms
++  // and so on, and no app takes it: Android reads it and pauses the search for
++  // `pause` ms, after `count` such cards for `long_pause`.
++  void HoldInRhythm(uint64_t on, uint64_t off, int rounds, uint64_t pause,
++                    int count, uint64_t long_pause) {
++    Discover();
++    After(1000);
++    const uint64_t start = now_, end = start + rounds * (on + off);
++    for (int found = 0;; found++) {
++      const uint64_t at = (now_ - start) % (on + off);
++      if (at + 60 > on) After(on + off - at);
++      if (now_ >= end) return;
++      After(60);
++      Activate(kPollA, kMifare);
++      for (int i = 0; i < 40; i++) Exchange();
++      AllowSearch(false);
++      LetGo(kDiscovery);
++      After(found < count ? pause : long_pause);
++      AllowSearch(true);
++    }
++  }
++
 +  CardArrival arrival_;
 +  uint64_t now_ = 5'000'000;
 +  int signs_ = 0;
@@ -322,6 +355,76 @@ index 0000000..1348322
 +    After(found < 10 ? 2000 : 10000);
 +    AllowSearch(true);
 +    After(found % 5 * 90);
++  }
++  EXPECT_EQ(signs_, 1);
++}
++
++// The same with the pauses droidloomd sets.
++TEST_F(CardArrivalTest, ACardThatStaysIsSaidOnceWithShortPauses) {
++  Discover();
++  After(300);
++  for (int found = 0; found < 500; found++) {
++    Activate(kPollA, kMifare);
++    for (int i = 0; i < 20; i++) Exchange();
++    AllowSearch(false);
++    LetGo(kDiscovery);
++    After(found < 20 ? 400 : 2000);
++    AllowSearch(true);
++    After(found % 5 * 90);
++  }
++  EXPECT_EQ(signs_, 1);
++}
++
++TEST_F(CardArrivalTest, ACardHeldInARhythmIsSaidEachTime) {
++  struct Rhythm {
++    uint64_t on, off;
++    int rounds;
++  };
++  // Android's pauses: the first ten cards.
++  for (Rhythm r : {Rhythm{1500, 1500, 10}, {1000, 2000, 10}, {2000, 1000, 5},
++                   {1000, 2500, 10}, {500, 2500, 10}}) {
++    arrival_ = CardArrival();
++    signs_ = 0;
++    HoldInRhythm(r.on, r.off, r.rounds, 2000, 10, 10000);
++    EXPECT_EQ(signs_, r.rounds) << r.on << " on, " << r.off << " off";
++  }
++  // droidloomd's: the first twenty,
++  for (Rhythm r : {Rhythm{1000, 1000, 10}, {1500, 1000, 6}, {500, 1500, 20},
++                   {1500, 1500, 6}, {2000, 1000, 5}}) {
++    arrival_ = CardArrival();
++    signs_ = 0;
++    HoldInRhythm(r.on, r.off, r.rounds, 400, 20, 2000);
++    EXPECT_EQ(signs_, r.rounds) << r.on << " on, " << r.off << " off";
++  }
++  // and all after them.
++  for (Rhythm r : {Rhythm{1500, 1500, 60}, {1000, 2000, 60}, {2000, 1000, 60}}) {
++    arrival_ = CardArrival();
++    signs_ = 0;
++    HoldInRhythm(r.on, r.off, r.rounds, 400, 0, 2000);
++    EXPECT_EQ(signs_, r.rounds) << r.on << " on, " << r.off << " off";
++    // Where the pauses change, a long one can cover the time the card is gone.
++    arrival_ = CardArrival();
++    signs_ = 0;
++    HoldInRhythm(r.on, r.off, r.rounds, 400, 20, 2000);
++    EXPECT_GE(signs_, r.rounds - 2) << r.on << " on, " << r.off << " off";
++  }
++}
++
++// Once an app has the card there are no pauses, and what was before counts no
++// more: the card may slip for a while.
++TEST_F(CardArrivalTest, APauseBeforeTheCardDoesNotCount) {
++  Discover();
++  AllowSearch(false);
++  After(2000);
++  AllowSearch(true);
++  After(700);
++  Activate(kPollB, kIsoDep);
++  EXPECT_EQ(signs_, 1);
++  for (int i = 0; i < 10; i++) {
++    Exchange();
++    Get({0x61, 0x06, 0x02, kDiscovery, 0x02});  // link loss
++    After(700);
++    Activate(kPollB, kIsoDep);
 +  }
 +  EXPECT_EQ(signs_, 1);
 +}
