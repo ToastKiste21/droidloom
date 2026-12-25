@@ -95,7 +95,8 @@ configuration:
   transmitter a host has;
 - the pinned base disables `android.hardware.location.network` at compile time;
   Play implies it only for apps targeting API 20 or older;
-- the compiled `services.jar` reports the detected Vulkan level and version.
+- the compiled `services.jar` reports the detected Vulkan level and version. On
+  a Mali that is none until `persist.vendor.droidloom.vulkan` is `1`.
 
 Check them in a staged payload with `debugfs -R 'cat /build.prop'` on
 `image/usr/lib/droidloom/images/images/vendor.raw.img`.

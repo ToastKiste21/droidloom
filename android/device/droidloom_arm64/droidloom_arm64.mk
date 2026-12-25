@@ -69,7 +69,8 @@ PRODUCT_PACKAGES += \
     libEGL_mesa \
     libGLESv1_CM_mesa \
     libGLESv2_mesa \
-    vulkan.freedreno
+    vulkan.freedreno \
+    vulkan.panfrost
 
 # Audio is intentionally non-networked and non-hardware-backed at this stage.
 # The upstream AIDL example service provides Android's required primary module,
@@ -90,7 +91,9 @@ PRODUCT_COPY_FILES += \
     frameworks/av/services/audiopolicy/config/surround_sound_configuration_5_0.xml:$(TARGET_COPY_OUT_VENDOR)/etc/surround_sound_configuration_5_0.xml
 
 # Android's loaders derive these exact filenames from the properties:
-# lib{EGL,GLESv1_CM,GLESv2}_mesa.so and vulkan.freedreno.so.
+# lib{EGL,GLESv1_CM,GLESv2}_mesa.so and vulkan.freedreno.so. A cell on a Mali
+# loads vulkan.panfrost.so instead, which shows itself only to the apps
+# persist.vendor.droidloom.vulkan names.
 # The ARM64 Mesa rendering path supports GLES 3.2 (0x00030002 = 196610).
 # The 64-bit-only base has no dex2oat32, so ART must select dex2oat64 for
 # installation and background optimization, as core_64_bit_only.mk does.

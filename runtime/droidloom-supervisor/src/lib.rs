@@ -161,8 +161,13 @@ impl GraphicsBackend {
     pub fn properties(self) -> &'static [(&'static str, &'static str)] {
         match self {
             Self::Drm | Self::KgslDmaHeap => &[],
-            // The image has no Mali Vulkan driver for games' ANGLE to run on.
-            Self::DrmDmaHeap => &[("debug.graphics.angle.force_enable_angle_for_games", "0")],
+            // PanVK shows itself only to the apps the user chose
+            // (persist.vendor.droidloom.vulkan), so games' ANGLE, which runs
+            // on Vulkan, cannot count on it.
+            Self::DrmDmaHeap => &[
+                ("ro.hardware.vulkan", "panfrost"),
+                ("debug.graphics.angle.force_enable_angle_for_games", "0"),
+            ],
             Self::Forwarding => &[("ro.hardware.vulkan", "droidloom"), ("ro.hardware.egl", "angle")],
         }
     }
@@ -844,7 +849,7 @@ mod tests {
     #[test]
     fn mali_games_start_on_mesa() {
         let result = GraphicsBackend::DrmDmaHeap.product_properties("ro.product.name=droidloom\n");
-        assert_eq!(result, "ro.product.name=droidloom\ndebug.graphics.angle.force_enable_angle_for_games=0\n");
+        assert_eq!(result, "ro.product.name=droidloom\nro.hardware.vulkan=panfrost\ndebug.graphics.angle.force_enable_angle_for_games=0\n");
     }
 
     #[test]

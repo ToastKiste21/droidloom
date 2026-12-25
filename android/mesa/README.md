@@ -15,9 +15,9 @@ descriptions, architecture dispatch, command-stream decoder and model entries
 need no patch.
 
 The ARM64 product builds Gallium Freedreno, Panfrost and Zink, Vulkan Freedreno
-(Turnip), and both MSM and KGSL kernel interfaces. Native DRM remains the cell
-default. Droidloom's product does not enable the Mali Vulkan driver, so games
-on a Mali start on Mesa's OpenGL instead of ANGLE.
+(Turnip) and Panfrost (PanVK), and both MSM and KGSL kernel interfaces. Native
+DRM remains the cell default. PanVK shows itself only to the apps the user
+chooses, so games on a Mali start on Mesa's OpenGL instead of ANGLE.
 Explicit `graphics_backend: "kgsl_dma_heap"` selects Zink over Turnip and the
 portable minigbm allocator; see `docs/architecture.md` for the device boundary.
 No software renderer is included.
@@ -71,10 +71,15 @@ Runtime patches under `android/aosp-patches/`:
   change as the Moto's host Mesa (Phonewave recipe `mesa-denial`).
 - `0042-mesa-panfrost-g78-g710.patch`: model entries for the Mali-G78 (Pixel 6)
   and Mali-G710 (Pixel 7). It stays out of the shader cache identity, which
-  only Adreno drivers read, as does the next one.
+  only Adreno drivers read, as do the next two.
 - `0048-mesa-panvk-valhall-v9.patch`: PanVK on Valhall v9 with the job manager
   (Mali-G57, G68, G77, G78), from Phonewave's `mesa-denial`, whose phones run
   Denial and its apps on it. Not conformant: Vulkan 1.3, hardware level 0.
+- `0049-mesa-panvk-by-choice.patch`: PanVK finds no GPU unless
+  `persist.vendor.droidloom.vulkan` says who may use it: `1` for every app but
+  the GPU process of Chromium's browsers, or a comma-separated list of
+  packages. An app reads it when it starts. Android declares Vulkan to apps and
+  to Google Play only with `1`, from the next start of the cell on.
 
 Validate a new host using real Android allocations, raw DMA-BUF and native
 Android EGL imports, GPU rendering/readback, native fences and synchronized CPU

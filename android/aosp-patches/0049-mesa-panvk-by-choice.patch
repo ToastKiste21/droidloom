@@ -1,0 +1,85 @@
+PanVK is offered to the apps the user chooses and to nobody without a choice:
+see droidloom_offers_vulkan() for persist.vendor.droidloom.vulkan.
+
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -13,6 +13,14 @@
+ 
+ #include <sys/stat.h>
+ 
++#include "util/detect_os.h"
++#if DETECT_OS_ANDROID
++#include <fcntl.h>
++#include <string.h>
++#include <sys/system_properties.h>
++#include <unistd.h>
++#endif
++
+ #include "util/disk_cache.h"
+ #include "util/os_misc.h"
+ #include "util/u_atomic.h"
+@@ -424,6 +432,51 @@
+    vk_physical_device_finish(&device->vk);
+ }
+ 
++#if DETECT_OS_ANDROID
++/* PanVK is not a conformant driver on Droidloom's Mali GPUs, and an app that
++ * finds a Vulkan device uses it instead of OpenGL ES. So the user says who sees
++ * it, in persist.vendor.droidloom.vulkan:
++ *
++ *    unset, "" or "0"   nobody
++ *    "1"                everybody but the GPU process of Chromium's browsers,
++ *                       which draws every page and is happy with GL
++ *    "a.b.c,d.e"        these packages, for a trial; Android itself does not
++ *                       see it and declares no Vulkan
++ */
++static bool
++droidloom_offers_vulkan(void)
++{
++   char choice[PROP_VALUE_MAX] = "";
++   char process[256] = "";
++
++   if (__system_property_get("persist.vendor.droidloom.vulkan", choice) <= 0 ||
++       !strcmp(choice, "0"))
++      return false;
++
++   int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
++   if (fd >= 0) {
++      ssize_t size = read(fd, process, sizeof(process) - 1);
++      process[MAX2(size, 0)] = '\0';
++      close(fd);
++   }
++
++   if (!strcmp(choice, "1"))
++      return !strstr(process, ":privileged_process");
++
++   /* "package:process" runs in the package's name. */
++   process[strcspn(process, ":")] = '\0';
++   if (!process[0])
++      return false;
++
++   char *next = choice;
++   for (char *package; (package = strsep(&next, ", "));) {
++      if (!strcmp(package, process))
++         return true;
++   }
++   return false;
++}
++#endif
++
+ VkResult
+ panvk_physical_device_init(struct panvk_physical_device *device,
+                            struct panvk_instance *instance,
+@@ -431,6 +484,11 @@
+ {
+    VkResult result;
+ 
++#if DETECT_OS_ANDROID
++   if (!droidloom_offers_vulkan())
++      return VK_ERROR_INCOMPATIBLE_DRIVER;
++#endif
++
+    result = create_kmod_dev(device, instance, drm_device);
+    if (result != VK_SUCCESS)
+       return result;

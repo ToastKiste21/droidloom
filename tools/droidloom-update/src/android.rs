@@ -1005,6 +1005,7 @@ const MESA_PATCHES: &[&str] = &[
 const PANFROST_PATCHES: &[&str] = &[
     "0042-mesa-panfrost-g78-g710.patch",
     "0048-mesa-panvk-valhall-v9.patch",
+    "0049-mesa-panvk-by-choice.patch",
 ];
 /// `work` holds what every product shares (the source projection journal,
 /// Mesa's source and Python modules, ccache and the host Mesa tools);

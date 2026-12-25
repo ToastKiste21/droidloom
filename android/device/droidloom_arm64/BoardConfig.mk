@@ -35,7 +35,7 @@ SOONG_CONFIG_minigbm_platform := msm
 # over Turnip. No software renderer is included.
 BOARD_MESA3D_USES_MESON_BUILD := true
 BOARD_MESA3D_GALLIUM_DRIVERS := freedreno panfrost zink
-BOARD_MESA3D_VULKAN_DRIVERS := freedreno
+BOARD_MESA3D_VULKAN_DRIVERS := freedreno panfrost
 BOARD_MESA3D_BUILD_LIBGBM := false
 # Optional dependencies must not trigger unpinned downloads inside the builder.
 BOARD_MESA3D_MESON_ARGS := -Dfreedreno-kmds=msm,kgsl --wrap-mode=nofallback
