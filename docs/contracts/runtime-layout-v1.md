@@ -690,6 +690,12 @@ to start; `set_nfc` fails in any state but `off` and `on`. Android switches in
 the background, so `set_nfc` often answers the old state and the client asks
 again.
 
+`nfc_vibration` and `set_nfc_vibration` (`enabled`) read and set whether the
+phone vibrates when a card comes to it, which it does until this is set. Both
+answer in `nfc_vibration` and need neither Android nor NFC. droidloomd keeps it
+in `/var/lib/droidloom/users/UID/nfc-vibration-v1.json` (root's, readable by
+everyone; `{"enabled": false}`); the device broker reads the file at each card.
+
 `set_do_not_disturb` (`enabled`) silences Android but for alarms and media, as
 `cmd notification set_dnd alarms` does, or takes that back; `do_not_disturb`
 reads whether Android is that quiet. Both answer in `do_not_disturb` and fail

@@ -95,8 +95,14 @@ mod games_driver;
 #[path = "hwui_renderer.rs"]
 mod hwui_renderer;
 
+#[path = "user_file.rs"]
+mod user_file;
+
 #[path = "keep_running.rs"]
 mod keep_running;
+
+#[path = "nfc_vibration.rs"]
+mod nfc_vibration;
 
 use progress::{LOG_HINT, Reporter};
 
@@ -295,6 +301,14 @@ pub enum ControlRequest {
     /// Turn NFC in Android on or off, where it can be used.
     SetNfc {
         /// On when true.
+        enabled: bool,
+    },
+    /// Read whether the phone vibrates when a card comes to it. The host keeps
+    /// that: neither request needs Android.
+    NfcVibration,
+    /// Have the phone vibrate for cards, or not.
+    SetNfcVibration {
+        /// It vibrates when true, as it does until this is set.
         enabled: bool,
     },
     /// Read whether Android is as quiet as `SetDoNotDisturb` makes it.
@@ -579,6 +593,9 @@ pub struct ControlResponse {
     /// What NFC in Android does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nfc: Option<NfcState>,
+    /// The phone vibrates when a card comes to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nfc_vibration: Option<bool>,
     /// Android is quiet except for alarms and media.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub do_not_disturb: Option<bool>,
@@ -611,6 +628,7 @@ impl ControlResponse {
             games_driver: None,
             renderer: None,
             nfc: None,
+            nfc_vibration: None,
             do_not_disturb: None,
             show_password: None,
         }
@@ -794,6 +812,7 @@ impl Daemon {
         ended.map(|_| ())
     }
 
+    #[allow(clippy::too_many_lines)] // One arm for each request.
     fn handle(
         &mut self,
         peer_uid: u32,
@@ -863,6 +882,10 @@ impl Daemon {
             ControlRequest::SetAccentColor { srgb } => self.set_accent_color(peer_uid, srgb),
             ControlRequest::Nfc => self.nfc(peer_uid),
             ControlRequest::SetNfc { enabled } => self.set_nfc(peer_uid, enabled),
+            ControlRequest::NfcVibration => self.nfc_vibration(peer_uid),
+            ControlRequest::SetNfcVibration { enabled } => {
+                self.set_nfc_vibration(peer_uid, enabled)
+            }
             ControlRequest::DoNotDisturb => self.do_not_disturb(peer_uid),
             ControlRequest::SetDoNotDisturb { enabled } => {
                 self.set_do_not_disturb(peer_uid, enabled)
@@ -1227,6 +1250,7 @@ impl Daemon {
             games_driver: None,
             renderer: None,
             nfc: None,
+            nfc_vibration: None,
             do_not_disturb: None,
             show_password: None,
         })
@@ -1268,6 +1292,7 @@ impl Daemon {
             games_driver: None,
             renderer: None,
             nfc: None,
+            nfc_vibration: None,
             do_not_disturb: None,
             show_password: None,
         })
@@ -1348,6 +1373,7 @@ impl Daemon {
             games_driver: None,
             renderer: None,
             nfc: None,
+            nfc_vibration: None,
             do_not_disturb: None,
             show_password: None,
         })
@@ -1701,6 +1727,7 @@ impl Daemon {
             games_driver: None,
             renderer: None,
             nfc: None,
+            nfc_vibration: None,
             do_not_disturb: None,
             show_password: None,
         })
@@ -1768,6 +1795,45 @@ impl Daemon {
         let mut response = self.success(state.message());
         response.nfc = Some(state);
         response
+    }
+
+    fn nfc_vibration(&self, peer_uid: u32) -> Result<ControlResponse, ControlError> {
+        let enabled = nfc_vibration::read(self.owner(peer_uid)?);
+        Ok(self.nfc_vibration_response(enabled))
+    }
+
+    fn set_nfc_vibration(
+        &self,
+        peer_uid: u32,
+        enabled: bool,
+    ) -> Result<ControlResponse, ControlError> {
+        nfc_vibration::set(self.owner(peer_uid)?, enabled)?;
+        Ok(self.nfc_vibration_response(enabled))
+    }
+
+    fn nfc_vibration_response(&self, enabled: bool) -> ControlResponse {
+        let mut response = self.success(if enabled {
+            "the phone vibrates when a card comes to it"
+        } else {
+            "the phone does not vibrate for cards"
+        });
+        response.nfc_vibration = Some(enabled);
+        response
+    }
+
+    /// The host user whose settings a request is about: Android's while it
+    /// runs, else whoever asks.
+    fn owner(&self, peer_uid: u32) -> Result<u32, ControlError> {
+        match &self.active {
+            Some(active) => {
+                authorize_uid(peer_uid, active.spec.host_uid)?;
+                Ok(active.spec.host_uid)
+            }
+            None if peer_uid == 0 => Err(ControlError::Invalid(
+                "Droidloom is not running; ask as the user it runs for".into(),
+            )),
+            None => Ok(peer_uid),
+        }
     }
 
     fn do_not_disturb(&self, peer_uid: u32) -> Result<ControlResponse, ControlError> {
@@ -2919,6 +2985,7 @@ mod tests {
                         games_driver: None,
                         renderer: None,
                         nfc: None,
+                        nfc_vibration: None,
                         do_not_disturb: None,
                         show_password: None,
                     },
@@ -3065,6 +3132,14 @@ mod tests {
         assert_eq!(
             parse(r#"{"command":"set_nfc","enabled":true}"#),
             ControlRequest::SetNfc { enabled: true }
+        );
+        assert_eq!(
+            parse(r#"{"command":"nfc_vibration"}"#),
+            ControlRequest::NfcVibration
+        );
+        assert_eq!(
+            parse(r#"{"command":"set_nfc_vibration","enabled":false}"#),
+            ControlRequest::SetNfcVibration { enabled: false }
         );
         assert_eq!(
             parse(r#"{"command":"do_not_disturb"}"#),
@@ -3364,6 +3439,13 @@ mod tests {
         let switch = request(&socket, &ControlRequest::SetNfc { enabled: true }).unwrap();
         assert!(!switch.ok);
         assert_eq!(switch.nfc, None);
+        // Whether the phone vibrates for cards is the host's to say. Only root
+        // has no answer of its own.
+        let vibration = request(&socket, &ControlRequest::NfcVibration).unwrap();
+        // SAFETY: credential query has no side effects.
+        let root = unsafe { libc::geteuid() } == 0;
+        assert_eq!(vibration.ok, !root);
+        assert_eq!(vibration.nfc_vibration.is_some(), !root);
         // Asking for Android's permissions does not start it either.
         let permissions = request(&socket, &ControlRequest::OpenPermissions).unwrap();
         assert!(!permissions.ok);

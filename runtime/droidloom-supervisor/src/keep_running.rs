@@ -1,16 +1,12 @@
 //! The apps whose task keeps running while their window is hidden, kept on
-//! the host for the presenter (`droidloom_contracts::keep_running`). The
-//! file is root's and readable by everyone: the presenter reads it as the
-//! user it runs for.
+//! the host for the presenter (`droidloom_contracts::keep_running`).
 
 use std::fs;
-use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 
 use droidloom_contracts::keep_running::{self, KeepRunning};
 
-use super::{ControlError, io_error};
+use super::{ControlError, io_error, user_file};
 
 /// What host user `uid` keeps running; nothing when the file is missing.
 pub(super) fn read(uid: u32) -> KeepRunning {
@@ -33,30 +29,8 @@ fn set_at(path: &Path, package: &str, on: bool) -> Result<(), ControlError> {
     if !keep.set(package, on) {
         return Ok(());
     }
-    let folder = path
-        .parent()
-        .ok_or_else(|| ControlError::Invalid("the keep-running file has no folder".into()))?;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o755)
-        .create(folder)
-        .map_err(|error| io_error("creating the keep-running folder", error))?;
-    let temporary = path.with_extension("json.tmp");
-    let written = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o644)
-            .open(&temporary)?;
-        file.write_all(&keep.to_bytes())?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)
-    })();
-    written.map_err(|error: io::Error| {
-        let _ = fs::remove_file(&temporary);
-        io_error("writing the keep-running file", error)
-    })
+    user_file::replace(path, &keep.to_bytes())
+        .map_err(|error| io_error("writing the keep-running file", error))
 }
 
 #[cfg(test)]
