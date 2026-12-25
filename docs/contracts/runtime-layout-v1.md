@@ -683,6 +683,12 @@ subscribes to Denial's settings document (`settings.document.subscribe` on
 `notifications.doNotDisturb`, once at the start and then when it changes, never
 the other way. Without Denial nothing is sent.
 
+`show_password` and `set_show_password` (`enabled`) read and set whether Android
+briefly shows characters typed into password fields, and answer in
+`show_password`. Android 17 has one setting for touch and one for real keys next
+to the older one: a set changes all three, and the answer is true as soon as one
+is on. Both fail while Android is not ready, without waiting for it.
+
 Boot waiting is bounded at 120 seconds, with short timeouts on readiness probes.
 Native framework replies have a 120-second deadline. Package-manager commands
 use 110 seconds. Timed-out subprocess groups receive

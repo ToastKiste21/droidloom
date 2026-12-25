@@ -77,6 +77,9 @@ pub use nfc::{NfcProblem, NfcState};
 #[path = "do_not_disturb.rs"]
 mod do_not_disturb;
 
+#[path = "show_password.rs"]
+mod show_password;
+
 #[path = "time_zone.rs"]
 mod time_zone;
 
@@ -297,6 +300,13 @@ pub enum ControlRequest {
     /// disturb", or take that back.
     SetDoNotDisturb {
         /// Quiet when true.
+        enabled: bool,
+    },
+    /// Read whether Android briefly shows characters typed into password fields.
+    ShowPassword,
+    /// Let Android briefly show those characters, or hide them at once.
+    SetShowPassword {
+        /// Shown when true.
         enabled: bool,
     },
     /// Read the OpenGL driver games start with.
@@ -566,6 +576,9 @@ pub struct ControlResponse {
     /// Android is quiet except for alarms and media.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub do_not_disturb: Option<bool>,
+    /// Android briefly shows characters typed into password fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_password: Option<bool>,
 }
 
 impl ControlResponse {
@@ -593,6 +606,7 @@ impl ControlResponse {
             renderer: None,
             nfc: None,
             do_not_disturb: None,
+            show_password: None,
         }
     }
 }
@@ -846,6 +860,10 @@ impl Daemon {
             ControlRequest::DoNotDisturb => self.do_not_disturb(peer_uid),
             ControlRequest::SetDoNotDisturb { enabled } => {
                 self.set_do_not_disturb(peer_uid, enabled)
+            }
+            ControlRequest::ShowPassword => self.show_password(peer_uid),
+            ControlRequest::SetShowPassword { enabled } => {
+                self.set_show_password(peer_uid, enabled)
             }
             ControlRequest::GamesDriver => self.games_driver(peer_uid),
             ControlRequest::SetGamesDriver { driver } => self.set_games_driver(peer_uid, driver),
@@ -1203,6 +1221,7 @@ impl Daemon {
             renderer: None,
             nfc: None,
             do_not_disturb: None,
+            show_password: None,
         })
     }
 
@@ -1243,6 +1262,7 @@ impl Daemon {
             renderer: None,
             nfc: None,
             do_not_disturb: None,
+            show_password: None,
         })
     }
 
@@ -1322,6 +1342,7 @@ impl Daemon {
             renderer: None,
             nfc: None,
             do_not_disturb: None,
+            show_password: None,
         })
     }
 
@@ -1674,6 +1695,7 @@ impl Daemon {
             renderer: None,
             nfc: None,
             do_not_disturb: None,
+            show_password: None,
         })
     }
 
@@ -1761,6 +1783,30 @@ impl Daemon {
         let mut response = self.success(message);
         response.do_not_disturb = Some(enabled);
         Ok(response)
+    }
+
+    fn show_password(&self, peer_uid: u32) -> Result<ControlResponse, ControlError> {
+        let shown = show_password::read(self.require_ready_android(peer_uid)?)?;
+        Ok(self.show_password_response(shown))
+    }
+
+    fn set_show_password(
+        &self,
+        peer_uid: u32,
+        enabled: bool,
+    ) -> Result<ControlResponse, ControlError> {
+        show_password::set(self.require_ready_android(peer_uid)?, enabled)?;
+        Ok(self.show_password_response(enabled))
+    }
+
+    fn show_password_response(&self, shown: bool) -> ControlResponse {
+        let mut response = self.success(if shown {
+            "Android briefly shows typed password characters"
+        } else {
+            "Android hides typed password characters"
+        });
+        response.show_password = Some(shown);
+        response
     }
 
     fn games_driver(&self, peer_uid: u32) -> Result<ControlResponse, ControlError> {
@@ -2862,6 +2908,7 @@ mod tests {
                         renderer: None,
                         nfc: None,
                         do_not_disturb: None,
+                        show_password: None,
                     },
                 )
                 .unwrap();
@@ -3014,6 +3061,14 @@ mod tests {
         assert_eq!(
             parse(r#"{"command":"set_do_not_disturb","enabled":false}"#),
             ControlRequest::SetDoNotDisturb { enabled: false }
+        );
+        assert_eq!(
+            parse(r#"{"command":"show_password"}"#),
+            ControlRequest::ShowPassword
+        );
+        assert_eq!(
+            parse(r#"{"command":"set_show_password","enabled":true}"#),
+            ControlRequest::SetShowPassword { enabled: true }
         );
         let display = DisplayDensity {
             dpi: 360,
