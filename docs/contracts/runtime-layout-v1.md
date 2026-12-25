@@ -384,8 +384,14 @@ unlock or a fingerprint match stays with root:
   read to its end. A copy that cannot be read is skipped and renamed to
   `.damaged` at the next write, never deleted. When none can be read,
   system_server ends the boot before its first scan and leaves
-  `/data/system/droidloom-app-list-lost`. The supervisor then stops the cell and
-  refuses to start it on the same storage until `droidloomd` restarts.
+  `/data/system/droidloom-app-list-lost`. The supervisor then stops the cell.
+- The supervisor keeps two generations of a complete `packages.xml` in
+  `app-list` below the cell's data directory (root, 0700), taken once Android is
+  ready and after each clean stop. Before a start it looks at Android's copies.
+  When all are damaged, or the last start left `droidloom-app-list-lost`, it
+  puts its own copy at `packages.xml.good`, the last one Android tries, each
+  generation once. With nothing left to offer it refuses the start until the
+  report is removed or other storage is in place.
 - Apps and private app data the list does not name go to
   `/data/droidloom-set-aside` (`app`, `user/ID`, `user_de/ID`), never deleted.
 - Before a stop the supervisor asks system_server to write its package lists

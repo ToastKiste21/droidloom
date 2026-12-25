@@ -74,7 +74,7 @@ pub(crate) fn read_credential(spec: &CellSpec) -> Option<String> {
     read_credential_file(&credential_path(spec))
 }
 
-fn open_at(directory: &OwnedFd, name: &str, flags: libc::c_int) -> io::Result<OwnedFd> {
+pub(crate) fn open_at(directory: &OwnedFd, name: &str, flags: libc::c_int) -> io::Result<OwnedFd> {
     let name = CString::new(name).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     // SAFETY: a valid directory descriptor and a NUL-terminated name.
     let fd = unsafe {
@@ -82,6 +82,7 @@ fn open_at(directory: &OwnedFd, name: &str, flags: libc::c_int) -> io::Result<Ow
             directory.as_raw_fd(),
             name.as_ptr(),
             flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
         )
     };
     if fd < 0 {
@@ -91,7 +92,7 @@ fn open_at(directory: &OwnedFd, name: &str, flags: libc::c_int) -> io::Result<Ow
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-fn unlink_at(directory: &OwnedFd, name: &str, flags: libc::c_int) -> io::Result<()> {
+pub(crate) fn unlink_at(directory: &OwnedFd, name: &str, flags: libc::c_int) -> io::Result<()> {
     let name = CString::new(name).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     // SAFETY: a valid directory descriptor and a NUL-terminated name.
     if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), flags) } < 0 {

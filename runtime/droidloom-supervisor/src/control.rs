@@ -623,7 +623,15 @@ impl ActiveCell {
         }
         let pid = wait_for_android_init(&self.spec, self.cell.host_pid(), progress)?;
         self.ready_init.set(Some(pid));
+        self.keep_app_list(true);
         Ok(pid)
+    }
+
+    /// Android has read its list of apps in this boot, so it is worth keeping.
+    fn keep_app_list(&self, running: bool) {
+        if let Err(error) = app_list::keep(&self.spec.data_dir, running) {
+            eprintln!("droidloomd: keep a copy of Android's list of apps: {error}");
+        }
     }
 
     /// Android's processes are killed, so what it still holds back is written
@@ -636,6 +644,9 @@ impl ActiveCell {
             eprintln!("droidloomd: stopping Android without its last package changes: {error}");
         }
         self.cell.stop().map_err(development_error)?;
+        if self.ready_init.get().is_some() {
+            self.keep_app_list(false);
+        }
         fs::File::open(&self.spec.data_dir)
             .and_then(|storage| {
                 // SAFETY: the descriptor stays open for the call.
@@ -652,9 +663,6 @@ struct Daemon {
     config: DaemonConfig,
     active: Option<ActiveCell>,
     last_exit: Option<String>,
-    /// Android stopped on a lost app list. It starts again only on other
-    /// storage, or after a restart of droidloomd.
-    app_list_lost: bool,
     progress: Reporter,
     /// CPU floors by package and Android user.
     floors: std::collections::HashMap<(String, u32), PackageFloors>,
@@ -684,7 +692,6 @@ impl Daemon {
             config,
             active: None,
             last_exit: None,
-            app_list_lost: false,
             progress: Reporter::default(),
             floors: std::collections::HashMap::new(),
         }
@@ -820,13 +827,8 @@ impl Daemon {
             )));
         }
 
-        if self.app_list_lost
-            && let Some(reason) = app_list::lost(&spec.data_dir)
-        {
-            return Err(ControlError::Invalid(reason));
-        }
-        self.app_list_lost = false;
         recover_development_cell(&spec).map_err(development_error)?;
+        app_list::check(&spec.data_dir).map_err(ControlError::Invalid)?;
         app_list::clear(&spec.data_dir)
             .map_err(|source| io_error("clear the last start's app list report", source))?;
         if let Some(folder) = app_list::set_aside(&spec.data_dir) {
@@ -880,7 +882,6 @@ impl Daemon {
             .as_ref()
             .is_some_and(|active| app_list::lost(&active.spec.data_dir).is_some());
         if lost && let Some(mut active) = self.active.take() {
-            self.app_list_lost = true;
             self.last_exit = Some(error.to_string());
             active.stop()?;
         }
