@@ -15,13 +15,26 @@ pub(super) fn read(pid: u32) -> Result<bool, ControlError> {
 
 /// Makes Android quiet, or takes that back, and says what came of it.
 pub(super) fn set(pid: u32, enabled: bool) -> Result<&'static str, ControlError> {
-    let wanted = if enabled { "alarms" } else { "off" };
+    let before = level(pid)?;
+    let Some(wanted) = command(enabled, before) else {
+        return check(enabled, "", before);
+    };
     let output = android_command::run(
         pid,
         10,
         &["/system/bin/cmd", "notification", "set_dnd", wanted],
     )?;
     check(enabled, &output, level(pid)?)
+}
+
+/// What to tell Android at `level`. "off" ends the mode that is on by hand,
+/// which has another level when the person turned it on in Android.
+fn command(enabled: bool, level: i32) -> Option<&'static str> {
+    match (enabled, level) {
+        (true, _) => Some("alarms"),
+        (false, ALARMS_ONLY) => Some("off"),
+        (false, _) => None,
+    }
 }
 
 fn level(pid: u32) -> Result<i32, ControlError> {
@@ -46,13 +59,22 @@ fn check(enabled: bool, output: &str, level: i32) -> Result<&'static str, Contro
 
 #[cfg(test)]
 mod tests {
-    use super::check;
+    use super::{check, command};
 
     #[test]
     fn quiet_means_alarms_only() {
         assert!(check(true, "", 3).is_ok());
         for level in [0, 1, 2] {
             assert!(check(true, "", level).is_err());
+        }
+    }
+
+    #[test]
+    fn only_what_the_host_turned_on_is_turned_off() {
+        assert_eq!(command(false, 3), Some("off"));
+        for level in [0, 1, 2] {
+            assert_eq!(command(false, level), None);
+            assert_eq!(command(true, level), Some("alarms"));
         }
     }
 

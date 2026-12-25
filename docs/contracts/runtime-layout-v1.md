@@ -676,8 +676,11 @@ again.
 `set_do_not_disturb` (`enabled`) silences Android but for alarms and media, as
 `cmd notification set_dnd alarms` does, or takes that back; `do_not_disturb`
 reads whether Android is that quiet. Both answer in `do_not_disturb` and fail
-while Android is not ready, without waiting for it. Modes the person set up in
-Android itself are left alone. `droidloom-applications` sends the request: it
+while Android is not ready, without waiting for it. Taking it back ends only
+"alarms only", the level this request sets: a mode the person turned on in
+Android itself goes on. Setting it replaces Android's own "Do not disturb" when
+that was turned on by hand, which does not come back after.
+`droidloom-applications` sends the request: it
 subscribes to Denial's settings document (`settings.document.subscribe` on
 `DENIAL_SOCKET`, else `$XDG_RUNTIME_DIR/denial/control.sock`) and passes on
 `notifications.doNotDisturb`, once at the start and then when it changes, never

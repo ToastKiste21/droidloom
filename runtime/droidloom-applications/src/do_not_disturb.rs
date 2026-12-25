@@ -1,10 +1,11 @@
 //! Android follows Denial's "Do not disturb".
 //!
 //! `deniald` sends its settings document at the start and after each change;
-//! `notifications.doNotDisturb` is the switch. Only a changed switch goes to
-//! Android, and nothing comes back: what the person sets in Android itself
-//! stays until they next turn Denial's switch. Without Denial, as on another
-//! desktop, this stays silent and looks for it once a minute.
+//! `notifications.doNotDisturb` is the switch. It goes to Android once at the
+//! start and when it changes, and nothing comes back: `droidloomd` leaves alone
+//! what the person turned on in Android itself while the switch is off. Without
+//! Denial, as on another desktop, this stays silent and looks for it once a
+//! minute.
 
 use std::ffi::OsString;
 use std::io;
@@ -14,7 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use async_io::{Async, Timer};
-use droidloom_supervisor::control::{ControlError, ControlRequest, ControlResponse, request};
+use droidloom_supervisor::control::{ControlRequest, request};
 use futures_lite::io::BufReader;
 use futures_lite::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, future};
 use serde_json::Value;
@@ -166,7 +167,8 @@ impl Android {
         let Some(quiet) = self.wanted.filter(|_| self.is_behind()) else {
             return;
         };
-        let deferred = match self.tell(quiet) {
+        let switch = ControlRequest::SetDoNotDisturb { enabled: quiet };
+        let deferred = match request(&self.socket, &switch) {
             Ok(response) if response.ok => {
                 self.told = Some(quiet);
                 self.reported = false;
@@ -180,21 +182,6 @@ impl Android {
             eprintln!("droidloom-applications: do not disturb deferred: {deferred}");
             self.reported = true;
         }
-    }
-
-    fn tell(&self, quiet: bool) -> Result<ControlResponse, ControlError> {
-        if self.told.is_none() && !quiet {
-            // At the start nobody has just turned the switch off. Take back only
-            // what Denial had asked for, not a mode set in Android itself.
-            let state = request(&self.socket, &ControlRequest::DoNotDisturb)?;
-            if state.do_not_disturb != Some(true) {
-                return Ok(state);
-            }
-        }
-        request(
-            &self.socket,
-            &ControlRequest::SetDoNotDisturb { enabled: quiet },
-        )
     }
 }
 
@@ -210,7 +197,6 @@ mod tests {
 
     const QUIET: &str = r#"{"command":"set_do_not_disturb","enabled":true}"#;
     const LOUD: &str = r#"{"command":"set_do_not_disturb","enabled":false}"#;
-    const READ: &str = r#"{"command":"do_not_disturb"}"#;
 
     fn published(document: &str) -> String {
         let result = serde_json::json!({"revision": 1, "document": document});
@@ -310,28 +296,11 @@ mod tests {
     }
 
     #[test]
-    fn a_start_leaves_a_mode_set_in_android() {
-        let host = Host::new(vec![
-            r#"{"ok":true,"state":"running","message":"","do_not_disturb":false}"#,
-        ]);
-        host.follow();
-        let mut denial = host.subscriber();
-        denial.write_all(switch(false).as_bytes()).unwrap();
-        assert_eq!(host.asked(), READ);
-        host.asked_nothing();
-        denial.write_all(switch(true).as_bytes()).unwrap();
-        assert_eq!(host.asked(), QUIET);
-    }
-
-    #[test]
-    fn a_start_takes_back_what_denial_had_asked_for() {
-        let host = Host::new(vec![
-            r#"{"ok":true,"state":"running","message":"","do_not_disturb":true}"#,
-        ]);
+    fn a_start_says_off_once() {
+        let host = Host::new(Vec::new());
         host.follow();
         let mut denial = host.subscriber();
         denial.write_all(published("{}").as_bytes()).unwrap();
-        assert_eq!(host.asked(), READ);
         assert_eq!(host.asked(), LOUD);
         host.asked_nothing();
     }
