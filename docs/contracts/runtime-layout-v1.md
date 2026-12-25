@@ -207,17 +207,19 @@ disabled. These projections may contain executable compatibility helpers, but
 they are not Android-writable storage and cannot target `/system`, `/vendor`,
 `/data`, or another Android namespace.
 
-## Private haptics, camera, fingerprint and location endpoints (DLDEV001)
+## Private haptics, camera, fingerprint, location and sensor endpoints (DLDEV001)
 
 The user `droidloom-devices.socket` unit owns `%t/droidloom/haptics.sock`,
-`%t/droidloom/camera.sock`, `%t/droidloom/fingerprint.sock` and
-`%t/droidloom/location.sock` under the same mode-0700 runtime directory. The
-supervisor may bind only those inodes at `/dev/socket/droidloom/haptics`,
-`/dev/socket/droidloom/camera`, `/dev/socket/droidloom/fingerprint` and
-`/dev/socket/droidloom/location`. One broker, `droidloom-devices`, runs as
-the host user and serves all four; it authenticates the kernel-mapped UID of
+`%t/droidloom/camera.sock`, `%t/droidloom/fingerprint.sock`,
+`%t/droidloom/location.sock` and `%t/droidloom/sensors.sock` under the same
+mode-0700 runtime directory. The supervisor may bind only those inodes at
+`/dev/socket/droidloom/haptics`, `/dev/socket/droidloom/camera`,
+`/dev/socket/droidloom/fingerprint`, `/dev/socket/droidloom/location` and
+`/dev/socket/droidloom/sensors`. One broker, `droidloom-devices`, runs as
+the host user and serves all five; it authenticates the kernel-mapped UID of
 the vibrator HAL (system, 1000), the camera provider (cameraserver, 1047),
-the authentication service (root, 0) and the GNSS HAL (gps, 1021) on each.
+the authentication service (root, 0), the GNSS HAL (gps, 1021) and the
+sensors HAL (system, 1000) on each.
 
 Records carry `DLDEV001`, a kind and bounded fields. Haptics clients send
 patterns of at most 64 steps and 30 seconds, which the broker plays through
@@ -251,6 +253,21 @@ verification waits while the session is locked. Elsewhere the broker claims
 fprintd's reader for each verification only, listens again after a no-match,
 and stops and releases the reader however it ends. Without hapticd, a camera
 or fprintd the broker reports no vibrator, no cameras and no reader.
+
+Sensor clients ask for the host's motion sensors, then set the period of each
+in one record; the broker sends readings until all are off or the connection
+ends. It reads the accelerometer and gyroscope from the kernel's IIO
+attributes, at most 100 times a second, and takes the magnetic field from
+steinerd (`HasMagneticField`), which fits the phone's own field off it. Android
+sees a sensor only when the host has it. Android's display never turns, so the
+readings are along the axes of the picture, not of the phone: the presenter
+writes whether the built-in panel is lit and its output's transform to
+`%t/droidloom/display.state` (`on 90`), replacing the file on each change. The
+broker reads nothing while the panel is dark, and spreads a turn over 200 ms
+that the gyroscope reports too. There is no batching, no wake-up sensor and no
+direct channel; Android derives gravity, linear acceleration and the rotation
+vectors itself. Its own rotation of the display and turning the screen off on
+its face are off, as they would read the accelerometer whenever it is lit.
 
 GNSS clients start and stop location. While started, the broker holds
 dmail's `org.dmail.Location1.Start` on a private system-bus connection, so

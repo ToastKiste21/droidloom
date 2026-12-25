@@ -1,5 +1,5 @@
 //! The host user's broker for Android's haptics, cameras, fingerprints,
-//! location and screen brightness.
+//! location, screen brightness and motion sensors.
 //!
 //! Android's vibrator service sends patterns on one socket; they go to
 //! hapticd on the system bus, over one connection kept for the broker's life
@@ -15,12 +15,14 @@
 //! a fourth for the host's screen lock when an Android app wants the device
 //! credential ([`credential`]). Android's GNSS service gets dmail's
 //! positions on a fifth ([`location`]). Droidloom's SystemUI sets the
-//! host's backlight on a sixth ([`brightness`]).
+//! host's backlight on a sixth ([`brightness`]). Android's sensor service
+//! reads the host's motion sensors on a seventh ([`sensors`]).
 
 mod brightness;
 mod credential;
 mod fingerprint;
 mod location;
+mod sensors;
 mod webcam;
 
 use std::collections::HashMap;
@@ -50,12 +52,12 @@ const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 /// times, as it finds cameras whose drivers load late.
 const BRAUN_RETRY_EVERY: Duration = Duration::from_secs(2);
 const BRAUN_RETRIES: u32 = 30;
-/// Android has one vibrator, camera, fingerprint and GNSS service; leave room for restarts.
-const MAX_CLIENTS: usize = 8;
+/// Android has one vibrator, camera, fingerprint, GNSS and sensor service; leave room for restarts.
+const MAX_CLIENTS: usize = 10;
 
 #[derive(Parser)]
 #[command(
-    about = "Host user's broker for Android's haptics, cameras, fingerprints, location and brightness"
+    about = "Host user's broker for Android's haptics, cameras, fingerprints, location, brightness and motion sensors"
 )]
 struct Arguments {
     /// Haptics socket, when not started by its socket unit.
@@ -76,6 +78,9 @@ struct Arguments {
     /// Brightness socket, when not started by its socket unit.
     #[arg(long)]
     brightness_socket: Option<PathBuf>,
+    /// Motion sensor socket, when not started by its socket unit.
+    #[arg(long)]
+    sensors_socket: Option<PathBuf>,
     /// Host-mapped UID of Android's vibrator service (system).
     #[arg(long, default_value_t = 1000)]
     haptics_uid: u32,
@@ -94,6 +99,9 @@ struct Arguments {
     /// Host-mapped UID of system_server, which hands SystemUI the brightness socket.
     #[arg(long, default_value_t = 1000)]
     brightness_uid: u32,
+    /// Host-mapped UID of Android's sensor service (system).
+    #[arg(long, default_value_t = 1000)]
+    sensors_uid: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -104,6 +112,7 @@ enum Endpoint {
     Credential,
     Location,
     Brightness,
+    Sensors,
 }
 
 /// The system bus, connected when first needed and again after a failure.
@@ -409,6 +418,7 @@ fn endpoint_of(path: &Path) -> Option<Endpoint> {
         "credential.sock" => Some(Endpoint::Credential),
         "location.sock" => Some(Endpoint::Location),
         "brightness.sock" => Some(Endpoint::Brightness),
+        "sensors.sock" => Some(Endpoint::Sensors),
         _ => None,
     }
 }
@@ -462,13 +472,16 @@ fn listeners(arguments: &Arguments) -> io::Result<Vec<(Endpoint, SeqPacketListen
         if let Some(path) = &arguments.brightness_socket {
             listeners.push((Endpoint::Brightness, bind(path)?));
         }
+        if let Some(path) = &arguments.sensors_socket {
+            listeners.push((Endpoint::Sensors, bind(path)?));
+        }
         return Ok(listeners);
     }
     let count: i32 = std::env::var("LISTEN_FDS")
         .ok()
         .and_then(|value| value.parse().ok())
-        .filter(|count| (1..=6).contains(count))
-        .ok_or_else(|| io::Error::other("devices needs one to six activation sockets"))?;
+        .filter(|count| (1..=7).contains(count))
+        .ok_or_else(|| io::Error::other("devices needs one to seven activation sockets"))?;
     let mut listeners = Vec::new();
     for raw in 3..3 + count {
         // SAFETY: fcntl validates the inherited descriptor before we own it.
@@ -522,6 +535,7 @@ fn run(arguments: &Arguments) -> io::Result<()> {
     check_peer_uid_mapping(&mapping, arguments.credential_uid)?;
     check_peer_uid_mapping(&mapping, arguments.location_uid)?;
     check_peer_uid_mapping(&mapping, arguments.brightness_uid)?;
+    check_peer_uid_mapping(&mapping, arguments.sensors_uid)?;
     let listeners = listeners(arguments)?;
     if listeners.is_empty() {
         return Err(io::Error::other("no device socket to serve"));
@@ -543,6 +557,7 @@ fn run(arguments: &Arguments) -> io::Result<()> {
             Endpoint::Credential => arguments.credential_uid,
             Endpoint::Location => arguments.location_uid,
             Endpoint::Brightness => arguments.brightness_uid,
+            Endpoint::Sensors => arguments.sensors_uid,
         };
         accepting.push(std::thread::spawn(move || -> io::Result<()> {
             loop {
@@ -579,6 +594,7 @@ fn run(arguments: &Arguments) -> io::Result<()> {
                         Endpoint::Credential => credential::serve(&socket),
                         Endpoint::Location => location::serve(&Arc::new(socket)),
                         Endpoint::Brightness => brightness::serve(&Arc::new(socket), &bus),
+                        Endpoint::Sensors => sensors::serve(&Arc::new(socket)),
                         _ => serve(&socket, endpoint, &haptics, &bus),
                     };
                     if let Err(error) = served {
@@ -671,6 +687,10 @@ mod tests {
         assert!(matches!(
             endpoint_of(Path::new("/run/user/1000/droidloom/brightness.sock")),
             Some(Endpoint::Brightness)
+        ));
+        assert!(matches!(
+            endpoint_of(Path::new("/run/user/1000/droidloom/sensors.sock")),
+            Some(Endpoint::Sensors)
         ));
         assert!(endpoint_of(Path::new("/run/user/1000/droidloom/audio.sock")).is_none());
     }

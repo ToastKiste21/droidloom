@@ -1,4 +1,4 @@
-//! Records between Android's haptics, camera, fingerprint and GNSS services
+//! Records between Android's haptics, camera, fingerprint, GNSS and sensor services
 //! and the host user's device broker, one per `SOCK_SEQPACKET` packet,
 //! little-endian.
 //!
@@ -12,6 +12,10 @@
 //! Location runs from [`Message::LocationStart`] to [`Message::LocationStop`]
 //! or the connection's end; meanwhile the broker sends the engine's state on
 //! each change and every fix.
+//! Motion sensors: [`Message::SensorsQuery`] gets one [`Message::SensorsList`].
+//! [`Message::SensorsRates`] says which sensors run and how fast, as a whole
+//! each time; the broker sends [`Message::SensorsSamples`] until the rates are
+//! all zero or the connection ends.
 //!
 //! Credential prompts go the other way, from root's supervisor to the broker
 //! on their own socket: [`Message::CredentialAsk`] shows the host's sheet, the
@@ -46,6 +50,8 @@ pub const MAX_FINGERS: usize = 16;
 pub const MAX_SECRET: usize = 1024;
 /// Most satellite signals one record carries.
 pub const MAX_SATELLITES: usize = 128;
+/// Most sensors one list, and most readings one record carries.
+pub const MAX_SENSORS: usize = 16;
 /// Largest record either side sends.
 pub const MAX_RECORD: usize = 8192;
 
@@ -83,6 +89,10 @@ const BRIGHTNESS_SET: u32 = 96;
 const BRIGHTNESS_RELEASE: u32 = 97;
 const BRIGHTNESS_STATE: u32 = 98;
 const BRIGHTNESS_UNAVAILABLE: u32 = 99;
+const SENSORS_QUERY: u32 = 112;
+const SENSORS_LIST: u32 = 113;
+const SENSORS_RATES: u32 = 114;
+const SENSORS_SAMPLES: u32 = 115;
 
 /// One step of a haptic pattern: `intensity` from 0 to 1 for `ms`; 0 is a pause.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -205,6 +215,60 @@ pub struct Fix {
     pub time_ms: i64,
     /// Satellites it used.
     pub satellites: u32,
+}
+
+/// A motion sensor. All three measure along the axes of the picture the
+/// phone shows: x to its right edge, y to its top edge, z out of the screen.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Motion {
+    /// m/s², gravity included: about +9.8 along the axis that points up.
+    Accelerometer,
+    /// rad/s, counterclockwise looking down each axis.
+    Gyroscope,
+    /// µT, the phone's own field taken off as far as the host knows it.
+    Magnetometer,
+}
+
+impl Motion {
+    /// Every motion sensor, in the order [`Message::SensorsRates`] has them.
+    pub const ALL: [Motion; 3] = [
+        Motion::Accelerometer,
+        Motion::Gyroscope,
+        Motion::Magnetometer,
+    ];
+
+    /// Its place in [`Motion::ALL`].
+    pub fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// A motion sensor the host has.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sensor {
+    /// What it measures.
+    pub kind: Motion,
+    /// The host's name for it.
+    pub name: String,
+    /// Largest value it reads, in its unit.
+    pub max_range: f32,
+    /// Smallest step between two values.
+    pub resolution: f32,
+    /// Shortest time between two readings, µs.
+    pub min_period_us: u32,
+}
+
+/// One reading of a motion sensor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sample {
+    /// Which sensor.
+    pub kind: Motion,
+    /// When it was read, `CLOCK_BOOTTIME` in ns, which the cell shares.
+    pub time_ns: i64,
+    /// Along x, y and z, in its unit.
+    pub value: [f32; 3],
+    /// 0 unreliable, 1 low, 2 medium, 3 high.
+    pub accuracy: u8,
 }
 
 /// A satellite system.
@@ -398,6 +462,15 @@ pub enum Message {
     },
     /// The host has no backlight.
     BrightnessUnavailable,
+    /// Which motion sensors does the host have?
+    SensorsQuery,
+    /// Reply to [`Message::SensorsQuery`].
+    SensorsList(Vec<Sensor>),
+    /// Time between two readings in µs for each of [`Motion::ALL`], 0 for a
+    /// sensor that is off. All zero ends the session.
+    SensorsRates([u32; 3]),
+    /// Readings, in the order they were taken.
+    SensorsSamples(Vec<Sample>),
 }
 
 /// A record that does not decode.
@@ -628,6 +701,12 @@ impl Reader<'_> {
             .filter(|count| *count <= most)
             .ok_or(Invalid("too many"))
     }
+    fn motion(&mut self) -> Result<Motion, Invalid> {
+        Motion::ALL
+            .get(usize::from(self.u8()?))
+            .copied()
+            .ok_or(Invalid("unknown sensor"))
+    }
     fn end(&self) -> Result<(), Invalid> {
         self.0
             .is_empty()
@@ -821,6 +900,45 @@ impl Message {
                 writer
             }
             Message::BrightnessUnavailable => Writer::new(BRIGHTNESS_UNAVAILABLE),
+            Message::SensorsQuery => Writer::new(SENSORS_QUERY),
+            Message::SensorsList(sensors) => {
+                let mut writer = Writer::new(SENSORS_LIST);
+                let sensors = &sensors[..sensors.len().min(MAX_SENSORS)];
+                // MAX_SENSORS fits a u32.
+                #[allow(clippy::cast_possible_truncation)]
+                writer.u32(sensors.len() as u32);
+                for sensor in sensors {
+                    writer.u8(sensor.kind as u8);
+                    writer.text(&sensor.name);
+                    writer.f32(sensor.max_range);
+                    writer.f32(sensor.resolution);
+                    writer.u32(sensor.min_period_us);
+                }
+                writer
+            }
+            Message::SensorsRates(periods) => {
+                let mut writer = Writer::new(SENSORS_RATES);
+                for period in periods {
+                    writer.u32(*period);
+                }
+                writer
+            }
+            Message::SensorsSamples(samples) => {
+                let mut writer = Writer::new(SENSORS_SAMPLES);
+                let samples = &samples[..samples.len().min(MAX_SENSORS)];
+                // MAX_SENSORS fits a u32.
+                #[allow(clippy::cast_possible_truncation)]
+                writer.u32(samples.len() as u32);
+                for sample in samples {
+                    writer.u8(sample.kind as u8);
+                    writer.u8(sample.accuracy);
+                    writer.i64(sample.time_ns);
+                    for value in sample.value {
+                        writer.f32(value);
+                    }
+                }
+                writer
+            }
         };
         writer.0
     }
@@ -949,6 +1067,44 @@ impl Message {
                 level: reader.level()?,
             },
             BRIGHTNESS_UNAVAILABLE => Message::BrightnessUnavailable,
+            SENSORS_QUERY => Message::SensorsQuery,
+            SENSORS_LIST => {
+                let count = reader.count(MAX_SENSORS)?;
+                Message::SensorsList(
+                    (0..count)
+                        .map(|_| {
+                            Ok(Sensor {
+                                kind: reader.motion()?,
+                                name: reader.text()?,
+                                max_range: reader.f32()?,
+                                resolution: reader.f32()?,
+                                min_period_us: reader.u32()?,
+                            })
+                        })
+                        .collect::<Result<_, Invalid>>()?,
+                )
+            }
+            SENSORS_RATES => Message::SensorsRates([reader.u32()?, reader.u32()?, reader.u32()?]),
+            SENSORS_SAMPLES => {
+                let count = reader.count(MAX_SENSORS)?;
+                Message::SensorsSamples(
+                    (0..count)
+                        .map(|_| {
+                            let kind = reader.motion()?;
+                            let accuracy = reader.u8()?;
+                            if accuracy > 3 {
+                                return Err(Invalid("unknown accuracy"));
+                            }
+                            Ok(Sample {
+                                kind,
+                                time_ns: reader.i64()?,
+                                value: [reader.f32()?, reader.f32()?, reader.f32()?],
+                                accuracy,
+                            })
+                        })
+                        .collect::<Result<_, Invalid>>()?,
+                )
+            }
             _ => return Err(Invalid("unknown kind")),
         };
         reader.end()?;
@@ -1061,6 +1217,29 @@ mod tests {
             Message::BrightnessRelease,
             Message::BrightnessState { level: 0.0 },
             Message::BrightnessUnavailable,
+            Message::SensorsQuery,
+            Message::SensorsList(vec![Sensor {
+                kind: Motion::Gyroscope,
+                name: "lsm6dso_gyro".into(),
+                max_range: 4.36,
+                resolution: 0.000_152_716,
+                min_period_us: 10_000,
+            }]),
+            Message::SensorsRates([10_000, 0, 50_000]),
+            Message::SensorsSamples(vec![
+                Sample {
+                    kind: Motion::Accelerometer,
+                    time_ns: 4_200_000_000,
+                    value: [0.0, 9.8, -0.1],
+                    accuracy: 3,
+                },
+                Sample {
+                    kind: Motion::Magnetometer,
+                    time_ns: 4_200_500_000,
+                    value: [18.0, 1.5, -46.6],
+                    accuracy: 1,
+                },
+            ]),
         ]
         .into_iter()
         .chain(SCANS.map(Message::FingerprintScan))
@@ -1125,6 +1304,22 @@ mod tests {
             };
             assert!(Message::decode(&set.encode()).is_err());
         }
+    }
+
+    #[test]
+    fn readings_android_cannot_take_do_not_decode() {
+        let sample = |value, accuracy| {
+            Message::SensorsSamples(vec![Sample {
+                kind: Motion::Accelerometer,
+                time_ns: 1,
+                value,
+                accuracy,
+            }])
+            .encode()
+        };
+        assert!(Message::decode(&sample([0.0; 3], 3)).is_ok());
+        assert!(Message::decode(&sample([0.0; 3], 4)).is_err());
+        assert!(Message::decode(&sample([0.0, f32::NAN, 0.0], 3)).is_err());
     }
 
     #[test]

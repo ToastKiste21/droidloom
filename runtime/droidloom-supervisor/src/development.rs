@@ -2060,7 +2060,7 @@ fn create_private_dev(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
     }
     // Clipboard, notifications, media players and web links go to the presenter.
     // Audio, the GPU server and the device broker (haptics, camera,
-    // fingerprint, location) are separate user brokers. The audio broker's
+    // fingerprint, location, sensors) are separate user brokers. The audio broker's
     // media volume and the device broker's brightness are framework-only
     // host channels. Their systemd-owned sockets
     // survive broker restarts, preserving the inodes bind-mounted into the
@@ -2078,6 +2078,7 @@ fn create_private_dev(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
         "camera",
         "fingerprint",
         "location",
+        "sensors",
         "volume",
         "brightness",
     ] {
@@ -2094,7 +2095,7 @@ fn create_private_dev(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
             }
             let target = if matches!(
                 name,
-                "audio" | "gpu" | "haptics" | "camera" | "fingerprint" | "location"
+                "audio" | "gpu" | "haptics" | "camera" | "fingerprint" | "location" | "sensors"
             ) {
                 root.join("dev/socket/droidloom").join(name)
             } else {
