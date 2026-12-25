@@ -1,6 +1,6 @@
-//! Records between Android's haptics, camera, fingerprint, GNSS, sensor and
-//! infrared services and the host user's device broker, one per `SOCK_SEQPACKET` packet,
-//! little-endian.
+//! Records between Android's haptics, camera, fingerprint, GNSS, sensor,
+//! infrared and NFC services and the host user's device broker, one per
+//! `SOCK_SEQPACKET` packet, little-endian.
 //!
 //! Every record starts with [`MAGIC`] and a 32-bit kind. Haptics are fire and
 //! forget except the query; the camera list and connect each get one reply.
@@ -26,6 +26,10 @@
 //! Bluetooth is a controller of the broker's own: after
 //! [`Message::BluetoothOpen`] and [`Message::BluetoothReady`] both sides send
 //! HCI packets as [`Message::BluetoothPacket`] until the connection ends.
+//!
+//! The NFC HAL sends [`Message::NfcCard`] when a card newly comes to the phone,
+//! on a connection of its own that it closes at once. Nothing about the card
+//! leaves Android, so the record has no fields, and there is no reply.
 //!
 //! Credential prompts go the other way, from root's supervisor to the broker
 //! on their own socket: [`Message::CredentialAsk`] shows the host's sheet, the
@@ -116,6 +120,8 @@ const INFRARED_SENT: u32 = 129;
 const BLUETOOTH_OPEN: u32 = 144;
 const BLUETOOTH_READY: u32 = 145;
 const BLUETOOTH_PACKET: u32 = 146;
+/// Also written out in the NFC HAL (`android/aosp-patches/0051-st-nfc-card-sign.patch`).
+const NFC_CARD: u32 = 160;
 
 /// One step of a haptic pattern: `intensity` from 0 to 1 for `ms`; 0 is a pause.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -546,6 +552,8 @@ pub enum Message {
         /// The packet after that number.
         data: Vec<u8>,
     },
+    /// A card newly came to the phone.
+    NfcCard,
 }
 
 /// A record that does not decode.
@@ -1052,6 +1060,7 @@ impl Message {
             }
             Message::BluetoothOpen => Writer::new(BLUETOOTH_OPEN),
             Message::BluetoothReady => Writer::new(BLUETOOTH_READY),
+            Message::NfcCard => Writer::new(NFC_CARD),
             Message::BluetoothPacket { kind, data } => {
                 let mut writer = Writer::new(BLUETOOTH_PACKET);
                 writer.u8(*kind);
@@ -1261,6 +1270,7 @@ impl Message {
             }
             BLUETOOTH_OPEN => Message::BluetoothOpen,
             BLUETOOTH_READY => Message::BluetoothReady,
+            NFC_CARD => Message::NfcCard,
             BLUETOOTH_PACKET => Message::BluetoothPacket {
                 kind: reader.u8()?,
                 data: reader.rest(MAX_PACKET)?,
@@ -1418,6 +1428,7 @@ mod tests {
                 kind: 1,
                 data: vec![0x03, 0x0c, 0x00],
             },
+            Message::NfcCard,
         ]
         .into_iter()
         .chain(SCANS.map(Message::FingerprintScan))
@@ -1498,6 +1509,15 @@ mod tests {
         assert!(Message::decode(&sample([0.0; 3], 3)).is_ok());
         assert!(Message::decode(&sample([0.0; 3], 4)).is_err());
         assert!(Message::decode(&sample([0.0, f32::NAN, 0.0], 3)).is_err());
+    }
+
+    #[test]
+    fn a_card_that_came_is_all_its_record_can_say() {
+        let mut record = Message::NfcCard.encode();
+        // As the NFC HAL has it.
+        assert_eq!(record, *b"DLDEV001\xa0\0\0\0");
+        record.push(0);
+        assert!(Message::decode(&record).is_err());
     }
 
     #[test]

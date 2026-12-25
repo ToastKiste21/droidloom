@@ -8,6 +8,7 @@
 pub mod applications;
 pub mod gapps;
 pub mod keep_running;
+pub mod nfc_vibration;
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;

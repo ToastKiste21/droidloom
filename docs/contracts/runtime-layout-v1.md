@@ -235,22 +235,24 @@ disabled. These projections may contain executable compatibility helpers, but
 they are not Android-writable storage and cannot target `/system`, `/vendor`,
 `/data`, or another Android namespace.
 
-## Private haptics, camera, fingerprint, location, sensor, infrared and Bluetooth endpoints (DLDEV001)
+## Private haptics, camera, fingerprint, location, sensor, infrared, Bluetooth and NFC endpoints (DLDEV001)
 
 The user `droidloom-devices.socket` unit owns `%t/droidloom/haptics.sock`,
 `%t/droidloom/camera.sock`, `%t/droidloom/fingerprint.sock`,
 `%t/droidloom/location.sock`, `%t/droidloom/sensors.sock`,
-`%t/droidloom/infrared.sock` and `%t/droidloom/bluetooth.sock` under the same
-mode-0700 runtime directory. The supervisor may bind only those inodes at
+`%t/droidloom/infrared.sock`, `%t/droidloom/bluetooth.sock` and
+`%t/droidloom/nfc.sock` under the same mode-0700 runtime directory. The
+supervisor may bind only those inodes at
 `/dev/socket/droidloom/haptics`, `/dev/socket/droidloom/camera`,
 `/dev/socket/droidloom/fingerprint`, `/dev/socket/droidloom/location`,
-`/dev/socket/droidloom/sensors`, `/dev/socket/droidloom/infrared` and
-`/dev/socket/droidloom/bluetooth`. One broker, `droidloom-devices`, runs as
-the host user and serves all seven; it authenticates the kernel-mapped UID of
-the vibrator HAL (system, 1000), the camera provider (cameraserver, 1047),
-the authentication service (root, 0), the GNSS HAL (gps, 1021), the sensors
-HAL (system, 1000), the consumer IR HAL (system, 1000) and the Bluetooth HAL
-(bluetooth, 1002) on each.
+`/dev/socket/droidloom/sensors`, `/dev/socket/droidloom/infrared`,
+`/dev/socket/droidloom/bluetooth` and `/dev/socket/droidloom/nfc`. One broker,
+`droidloom-devices`, runs as the host user and serves all eight; it
+authenticates the kernel-mapped UID of the vibrator HAL (system, 1000), the
+camera provider (cameraserver, 1047), the authentication service (root, 0), the
+GNSS HAL (gps, 1021), the sensors HAL (system, 1000), the consumer IR HAL
+(system, 1000), the Bluetooth HAL (bluetooth, 1002) and the NFC HAL (nfc, 1027)
+on each.
 
 Records carry `DLDEV001`, a kind and bounded fields. Haptics clients send
 patterns of at most 64 steps and 30 seconds, which the broker plays through
@@ -326,6 +328,21 @@ pairing is paired on the host. A device that plays the host's sound is not
 connected for Android. What Android had connected is disconnected with its
 link, what the host had connected is not. Nothing runs while Android's
 Bluetooth is off, which it is until the user switches it on.
+
+The NFC HAL says that a card came to the phone, on a connection it opens for
+that and closes at once, and never waits for the broker. The record has no
+fields: what card it is stays in Android. The HAL tells it from the kind of the
+chip's messages (`st21nfc/include/card_arrival.h` in patch 0051): only for a
+card the chip found while Android searches, not while the phone acts as one and
+not for a reader's field. A card that stays is said once. Presence checks, a
+reader app that starts over and Android's pauses between searches activate it
+again and again; it counts as gone once the chip searched for a second in all
+without finding one. The broker then vibrates for 90 ms through hapticd, unless
+the user turned that off (`set_nfc_vibration` below). Android's NFC service
+vibrates for 200 ms itself when an app takes the card; the broker leaves out a
+single vibration of that length in the two seconds after its own. It cannot
+tell an app's own vibration for the card from any other, so that one plays as
+well.
 
 GNSS clients start and stop location. While started, the broker holds
 dmail's `org.dmail.Location1.Start` on a private system-bus connection, so

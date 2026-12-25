@@ -627,6 +627,7 @@ dependencies = [
  "cc",
  "clap",
  "droidloom-camera",
+ "droidloom-contracts",
  "droidloom-denial-ipc",
  "droidloom-device-protocol",
  "futures-lite",

@@ -18,7 +18,8 @@
 //! host's backlight on a sixth ([`brightness`]). Android's sensor service
 //! reads the host's motion sensors on a seventh ([`sensors`]), and its
 //! consumer IR service sends its signals on an eighth ([`infrared`]). Its
-//! Bluetooth stack finds a controller on a ninth ([`bluetooth`]).
+//! Bluetooth stack finds a controller on a ninth ([`bluetooth`]). Its NFC HAL
+//! says on a tenth that a card came, for which the phone vibrates ([`nfc`]).
 
 mod bluetooth;
 mod brightness;
@@ -26,6 +27,7 @@ mod credential;
 mod fingerprint;
 mod infrared;
 mod location;
+mod nfc;
 mod sensors;
 mod torch;
 mod webcam;
@@ -36,9 +38,9 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use droidloom_denial_ipc::{IpcError, SeqPacket, SeqPacketListener};
@@ -63,7 +65,7 @@ const MAX_CLIENTS: usize = 16;
 
 #[derive(Parser)]
 #[command(
-    about = "Host user's broker for Android's haptics, cameras, fingerprints, location, brightness and motion sensors"
+    about = "Host user's broker for Android's haptics, cameras, fingerprints, location, brightness, motion sensors and cards at its NFC reader"
 )]
 struct Arguments {
     /// Haptics socket, when not started by its socket unit.
@@ -93,6 +95,9 @@ struct Arguments {
     /// Bluetooth socket, when not started by its socket unit.
     #[arg(long)]
     bluetooth_socket: Option<PathBuf>,
+    /// NFC socket, when not started by its socket unit.
+    #[arg(long)]
+    nfc_socket: Option<PathBuf>,
     /// Host-mapped UID of Android's vibrator service (system).
     #[arg(long, default_value_t = 1000)]
     haptics_uid: u32,
@@ -120,6 +125,9 @@ struct Arguments {
     /// Host-mapped UID of Android's Bluetooth controller service (bluetooth).
     #[arg(long, default_value_t = 1002)]
     bluetooth_uid: u32,
+    /// Host-mapped UID of Android's NFC service (nfc).
+    #[arg(long, default_value_t = 1027)]
+    nfc_uid: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -133,6 +141,7 @@ enum Endpoint {
     Sensors,
     Infrared,
     Bluetooth,
+    Nfc,
 }
 
 /// The system bus, connected when first needed and again after a failure.
@@ -158,8 +167,11 @@ impl Bus {
 
 struct Haptics {
     bus: Bus,
-    /// The effect playing; only this connection can cancel it.
+    /// Android's effect playing; only this connection can cancel it.
     playing: Mutex<Option<u64>>,
+    /// A sign for a card is on its way to the motor.
+    signing: AtomicBool,
+    given: Mutex<nfc::Given>,
 }
 
 impl Haptics {
@@ -212,7 +224,34 @@ impl Haptics {
         }
     }
 
+    /// Plays Android's vibration.
     fn play(&self, steps: &[Step]) {
+        let mut given = self.given.lock().unwrap_or_else(PoisonError::into_inner);
+        let left_out = given.stands_for(steps, Instant::now());
+        drop(given);
+        if left_out {
+            return;
+        }
+        if let Some(effect) = self.start(steps) {
+            *self.playing.lock().unwrap_or_else(PoisonError::into_inner) = Some(effect);
+        }
+    }
+
+    /// Vibrates for a card that came to the phone. A motor that does not answer
+    /// costs seconds, so further cards meanwhile get no sign.
+    fn card_came(&self) {
+        if !nfc::wanted() || self.signing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if self.start(&nfc::SIGN).is_some() {
+            let mut given = self.given.lock().unwrap_or_else(PoisonError::into_inner);
+            given.sign(Instant::now());
+        }
+        self.signing.store(false, Ordering::Release);
+    }
+
+    /// Plays a pattern in place of the one playing, and names it.
+    fn start(&self, steps: &[Step]) -> Option<u64> {
         let pattern: Vec<(u32, f64)> = steps
             .iter()
             .map(|step| (step.ms, f64::from(step.intensity)))
@@ -228,11 +267,9 @@ impl Haptics {
             .body()
             .deserialize::<u64>()
         });
-        let mut playing = self.playing.lock().unwrap_or_else(PoisonError::into_inner);
-        match effect {
-            Ok(effect) => *playing = Some(effect),
-            Err(error) => eprintln!("droidloom-devices: hapticd did not play: {error}"),
-        }
+        effect
+            .map_err(|error| eprintln!("droidloom-devices: hapticd did not play: {error}"))
+            .ok()
     }
 
     fn stop(&self) {
@@ -380,6 +417,7 @@ fn serve(socket: &SeqPacket, endpoint: Endpoint, haptics: &Haptics, bus: &Bus) -
             (Endpoint::Haptics, Message::HapticsQuery) => send(socket, &haptics.device())?,
             (Endpoint::Haptics, Message::HapticsPlay(steps)) => haptics.play(&steps),
             (Endpoint::Haptics, Message::HapticsStop) => haptics.stop(),
+            (Endpoint::Nfc, Message::NfcCard) => haptics.card_came(),
             (Endpoint::Camera, Message::CameraList) => {
                 let cameras = if webcam::braun_installed() {
                     cameras(bus)
@@ -444,6 +482,7 @@ fn endpoint_of(path: &Path) -> Option<Endpoint> {
         "sensors.sock" => Some(Endpoint::Sensors),
         "infrared.sock" => Some(Endpoint::Infrared),
         "bluetooth.sock" => Some(Endpoint::Bluetooth),
+        "nfc.sock" => Some(Endpoint::Nfc),
         _ => None,
     }
 }
@@ -506,13 +545,16 @@ fn listeners(arguments: &Arguments) -> io::Result<Vec<(Endpoint, SeqPacketListen
         if let Some(path) = &arguments.bluetooth_socket {
             listeners.push((Endpoint::Bluetooth, bind(path)?));
         }
+        if let Some(path) = &arguments.nfc_socket {
+            listeners.push((Endpoint::Nfc, bind(path)?));
+        }
         return Ok(listeners);
     }
     let count: i32 = std::env::var("LISTEN_FDS")
         .ok()
         .and_then(|value| value.parse().ok())
-        .filter(|count| (1..=9).contains(count))
-        .ok_or_else(|| io::Error::other("devices needs one to nine activation sockets"))?;
+        .filter(|count| (1..=10).contains(count))
+        .ok_or_else(|| io::Error::other("devices needs one to ten activation sockets"))?;
     let mut listeners = Vec::new();
     for raw in 3..3 + count {
         // SAFETY: fcntl validates the inherited descriptor before we own it.
@@ -569,6 +611,7 @@ fn run(arguments: &Arguments) -> io::Result<()> {
     check_peer_uid_mapping(&mapping, arguments.sensors_uid)?;
     check_peer_uid_mapping(&mapping, arguments.infrared_uid)?;
     check_peer_uid_mapping(&mapping, arguments.bluetooth_uid)?;
+    check_peer_uid_mapping(&mapping, arguments.nfc_uid)?;
     end_on_request()?;
     let listeners = listeners(arguments)?;
     if listeners.is_empty() {
@@ -577,6 +620,8 @@ fn run(arguments: &Arguments) -> io::Result<()> {
     let haptics = Arc::new(Haptics {
         bus: Bus(Mutex::new(None)),
         playing: Mutex::new(None),
+        signing: AtomicBool::new(false),
+        given: Mutex::new(nfc::Given::default()),
     });
     let bus = Arc::new(Bus(Mutex::new(None)));
     let clients = Arc::new(AtomicUsize::new(0));
@@ -594,6 +639,7 @@ fn run(arguments: &Arguments) -> io::Result<()> {
             Endpoint::Sensors => arguments.sensors_uid,
             Endpoint::Infrared => arguments.infrared_uid,
             Endpoint::Bluetooth => arguments.bluetooth_uid,
+            Endpoint::Nfc => arguments.nfc_uid,
         };
         accepting.push(std::thread::spawn(move || -> io::Result<()> {
             loop {
@@ -765,6 +811,10 @@ mod tests {
         assert!(matches!(
             endpoint_of(Path::new("/run/user/1000/droidloom/bluetooth.sock")),
             Some(Endpoint::Bluetooth)
+        ));
+        assert!(matches!(
+            endpoint_of(Path::new("/run/user/1000/droidloom/nfc.sock")),
+            Some(Endpoint::Nfc)
         ));
         assert!(endpoint_of(Path::new("/run/user/1000/droidloom/audio.sock")).is_none());
     }
