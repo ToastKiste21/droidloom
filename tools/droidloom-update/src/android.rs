@@ -1134,6 +1134,7 @@ pub fn build_targets(
         "android/power",
         "android/haptics",
         "android/location",
+        "android/sensors",
         "android/camera",
         "android/media",
         "android/authentication",

@@ -805,6 +805,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "droidloom-sensors"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "droidloom-source"
 version = "0.1.0"
 dependencies = [

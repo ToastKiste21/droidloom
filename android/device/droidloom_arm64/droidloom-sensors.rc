@@ -1,0 +1,8 @@
+# Motion sensor readings come from the host user's device broker through the
+# socket the supervisor binds into the cell.
+service vendor.sensors-droidloom /vendor/bin/hw/android.hardware.sensors-service.droidloom
+    class hal
+    user system
+    group system
+    interface aidl android.hardware.sensors.ISensors/default
+    stdio_to_kmsg

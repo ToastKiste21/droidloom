@@ -18,9 +18,13 @@
     <integer name="config_defaultRefreshRate">0</integer>
     <integer name="config_defaultPeakRefreshRate">1000</integer>
     <!-- Linux owns whole-host suspend. Android still defers its own background
-         work when the host display is off; the cell has no motion sensor. -->
+         work when the host display is off, and rests its motion sensors then. -->
     <bool name="config_enableAutoPowerModes">true</bool>
     <bool name="config_autoPowerModeUseMotionSensor">false</bool>
+    <!-- The host turns the picture and turns the screen off. Android would read
+         the accelerometer all the while its display is on to offer the same. -->
+    <bool name="config_supportAutoRotation">false</bool>
+    <bool name="config_flipToScreenOffEnabled">false</bool>
     <!-- Stay within Denial's 22 logical px tile clip at default 230 dpiPerScale (~15.3 dp). -->
     <dimen name="system_app_widget_background_radius">15dp</dimen>
     <dimen name="system_app_widget_inner_radius">8dp</dimen>

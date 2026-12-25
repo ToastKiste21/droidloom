@@ -6,6 +6,7 @@ members = [
     "android/haptics/droidloom-haptics",
     "android/camera/droidloom-camera",
     "android/authentication/droidloom-authentication",
+    "android/sensors/droidloom-sensors",
     "runtime/droidloom-applications",
     "runtime/droidloom-audio",
     "runtime/droidloom-audio-protocol",

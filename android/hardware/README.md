@@ -4,8 +4,9 @@ Android Binder service contracts and HAL build integration live here:
 
 - Composer AIDL/HWC3 transport to the private host-presenter socket;
 - GBM/DMA-BUF allocator and mapper;
-- supporting Android HAL configuration. Dedicated sensor, vibrator and camera
-  brokers are not established preview features.
+- supporting Android HAL configuration. The vibrator, camera, GNSS and sensors
+  HALs live in `android/haptics`, `android/camera`, `android/location` and
+  `android/sensors`; the host user's device broker serves them.
 
 The Composer path must use the protocol contract in `protocol/` and may never
 open a DRM card/KMS node.

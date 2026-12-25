@@ -316,12 +316,14 @@ fn android_vendor_build_uses_the_safe_rust_composer_core() {
     // Five shared transport/codec crates also build platform variants for WMS
     // and its native input receiver. The haptics, camera and authentication
     // HALs add the device protocol, their libraries and their services; the
-    // GNSS HAL its service; Wi-Fi adds the supplicant; V4L2 media adds the
-    // Codec2 hardware service.
-    assert_eq!(android_bp.matches("vendor: true").count(), 27);
+    // GNSS HAL its service; the sensors HAL its library and its service;
+    // Wi-Fi adds the supplicant; V4L2 media adds the Codec2 hardware service.
+    assert_eq!(android_bp.matches("vendor: true").count(), 29);
     assert!(android_bp.contains("name: \"android.hardware.media.c2-service.droidloom\""));
     assert!(android_bp.contains("name: \"android.hardware.gnss-service.droidloom\""));
     assert!(android_bp.contains("\"android.hardware.gnss-V7-rust\""));
+    assert!(android_bp.contains("name: \"android.hardware.sensors-service.droidloom\""));
+    assert!(android_bp.contains("\"android.hardware.sensors-V3-rust\""));
     assert!(android_bp.contains("name: \"android.hardware.wifi.supplicant-service.droidloom\""));
     assert!(android_bp.contains("name: \"droidloom-wificond\""));
 
@@ -337,6 +339,8 @@ fn android_vendor_build_uses_the_safe_rust_composer_core() {
     assert!(product.contains("android.hardware.power-service.droidloom"));
     // The GPS feature the cell declares needs a GNSS HAL behind it.
     assert!(product.contains("android.hardware.gnss-service.droidloom"));
+    // So do the accelerometer, compass and gyroscope features.
+    assert!(product.contains("android.hardware.sensors-service.droidloom"));
     assert!(product.contains("android.hardware.media.c2-service.droidloom"));
     assert!(!product.contains("android.hardware.power-service.example"));
     assert!(product.contains("debug.hwui.use_hint_manager=true"));

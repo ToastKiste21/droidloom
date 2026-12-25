@@ -85,7 +85,7 @@ configuration:
   has no `dex2oat32`);
 - `android.hardware.droidloom_app_compatibility.xml` declares the features Play
   infers from ordinary permissions: Bluetooth, location, Wi-Fi, camera,
-  microphone, the common sensors and the standard phone software features.
+  microphone, the motion sensors and the standard phone software features.
   The XML explains why telephony, USB, NFC and biometrics are left out.
 - the SettingsProvider overlay keeps Bluetooth off on fresh data. Data created
   before that overlay needs `settings put global bluetooth_on 0` once;
