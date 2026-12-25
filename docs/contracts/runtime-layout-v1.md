@@ -143,16 +143,24 @@ reference.
 ## Device allowlist
 
 The initial device set is null, zero, full, random, urandom, tty/ptmx/devpts,
-the standard FUSE node used by Android's private emulated-storage mount,
-ashmem only if an AOSP compatibility audit still requires it, the three private
-Binder devices, and exactly one configured DRM render node. No `card*`, KMS,
-physical input, framebuffer, camera, media, USB, Bluetooth, modem, block, raw
-memory, or host control node is allowed. The synthetic sysfs exposes the
-otherwise-empty fusectl mount point but no host FUSE connections. It also
-projects a read-only allowlist of battery and charger status attributes from
-host power-supply sysfs. This lets Android schedule charging-only maintenance
-against the real power source without exposing power-supply controls or device
-links.
+the standard FUSE node used by Android's private emulated-storage mount, the TUN
+node behind Android's VPN apps, ashmem only if an AOSP compatibility audit still
+requires it, the three private Binder devices, and exactly one configured DRM
+render node. No `card*`, KMS, physical input, framebuffer, camera, media, USB,
+Bluetooth, modem, block, raw memory, or host control node is allowed. The
+synthetic sysfs exposes the otherwise-empty fusectl mount point but no host FUSE
+connections. It also projects a read-only allowlist of battery and charger
+status attributes from host power-supply sysfs. This lets Android schedule
+charging-only maintenance against the real power source without exposing
+power-supply controls or device links.
+
+`/dev/tun` (10,200) is there for Android's VPN apps, mode 0660 and owned by
+`system:vpn` as Android's own `ueventd.rc` has it; Android's init links
+`/dev/net/tun` to it. Apps cannot open it: `system_server` does for the VPN the
+person allowed. An interface belongs to the network namespace the node was
+opened in, so a VPN in Android covers Android's network alone, never the host's,
+and creating one needs `CAP_NET_ADMIN` over that namespace. A node that cannot
+be made does not keep Android from starting.
 
 NFC is off until the host has the file `/etc/droidloom/nfc`. With it, a host
 whose driver offers an ST21NFC controller as `/dev/st21nfc` when Android starts

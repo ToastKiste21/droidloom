@@ -1964,6 +1964,7 @@ fn create_private_dev(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
     }
     expose_v4l2_codec_devices(root);
     expose_nfc_controller(root);
+    expose_tun(&dev);
 
     let denial_target = root.join(ANDROID_DENIAL_SOCKET);
     create_mount_target(&denial_target)?;
@@ -2440,6 +2441,20 @@ fn bind_host_device_features(spec: &CellSpec, root: &Path) -> Result<(), Develop
     bind_mount(&source, &target, true)
 }
 
+/// Gives Android the node behind its VPN apps, for `system_server` alone as on
+/// a phone (`0660 system vpn` in its ueventd.rc): an app asks that service. An
+/// interface made here belongs to the network namespace of whoever opened the
+/// node, the cell's, and making one takes `CAP_NET_ADMIN` over it.
+fn expose_tun(dev: &Path) {
+    let target = dev.join("tun");
+    if let Err(error) = make_device_node(&target, "c", 10, 200, "660")
+        .and_then(|()| set_owner(&target, SYSTEM_UID, VPN_GID))
+    {
+        let _ = fs::remove_file(&target);
+        eprintln!("droidloom-supervisor: VPN apps in Android cannot start: {error}");
+    }
+}
+
 /// ST's raw NCI device, where the host's driver found a chip that answers.
 pub(crate) const NFC_CONTROLLER: &str = "/dev/st21nfc";
 /// The same device below Android's root.
@@ -2451,6 +2466,9 @@ pub(crate) const NFC_FEATURES: &str = "vendor/etc/permissions/droidloom-nfc.xml"
 pub(crate) const NFC_SWITCH: &str = "/etc/droidloom/nfc";
 /// With this file on the host Android may also act as a contactless card.
 const NFC_CARD_EMULATION: &str = "/etc/droidloom/nfc-card-emulation";
+/// Android's `system` user and `vpn` group.
+const SYSTEM_UID: u32 = 1000;
+const VPN_GID: u32 = 1016;
 /// Android's `nfc` user.
 const NFC_UID: u32 = 1027;
 
