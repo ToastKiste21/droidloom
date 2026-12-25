@@ -52,7 +52,8 @@ atomically reconciles ordinary XDG entries below
 changes while retaining the last good catalog across temporary Android
 restarts. It also sets Android's night mode from the desktop portal's
 `color-scheme`, at start and on each change, so Android follows the host's
-dark or light theme. The privileged daemon never writes into a user's home
+dark or light theme, and makes Android quiet while "Do not disturb" is on in
+Denial's settings. The privileged daemon never writes into a user's home
 directory.
 
 The user-facing lifecycle is:

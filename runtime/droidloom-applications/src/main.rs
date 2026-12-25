@@ -15,6 +15,7 @@ use droidloom_applications::{
 };
 use droidloom_supervisor::control::DEFAULT_CONTROL_SOCKET;
 
+mod do_not_disturb;
 mod theme;
 
 #[derive(Debug, Parser)]
@@ -66,6 +67,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     theme::follow(cli.socket.clone());
+    do_not_disturb::follow(cli.socket.clone());
     loop {
         let mut events = match subscribe_applications(&cli.socket) {
             Ok(stream) => stream,

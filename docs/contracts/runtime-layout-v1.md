@@ -665,6 +665,16 @@ to start; `set_nfc` fails in any state but `off` and `on`. Android switches in
 the background, so `set_nfc` often answers the old state and the client asks
 again.
 
+`set_do_not_disturb` (`enabled`) silences Android but for alarms and media, as
+`cmd notification set_dnd alarms` does, or takes that back; `do_not_disturb`
+reads whether Android is that quiet. Both answer in `do_not_disturb` and fail
+while Android is not ready, without waiting for it. Modes the person set up in
+Android itself are left alone. `droidloom-applications` sends the request: it
+subscribes to Denial's settings document (`settings.document.subscribe` on
+`DENIAL_SOCKET`, else `$XDG_RUNTIME_DIR/denial/control.sock`) and passes on
+`notifications.doNotDisturb`, once at the start and then when it changes, never
+the other way. Without Denial nothing is sent.
+
 Boot waiting is bounded at 120 seconds, with short timeouts on readiness probes.
 Native framework replies have a 120-second deadline. Package-manager commands
 use 110 seconds. Timed-out subprocess groups receive

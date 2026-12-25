@@ -74,6 +74,9 @@ mod android_command;
 mod nfc;
 pub use nfc::{NfcProblem, NfcState};
 
+#[path = "do_not_disturb.rs"]
+mod do_not_disturb;
+
 #[path = "time_zone.rs"]
 mod time_zone;
 
@@ -286,6 +289,14 @@ pub enum ControlRequest {
     /// Turn NFC in Android on or off, where it can be used.
     SetNfc {
         /// On when true.
+        enabled: bool,
+    },
+    /// Read whether Android is as quiet as `SetDoNotDisturb` makes it.
+    DoNotDisturb,
+    /// Silence Android but for alarms and media, to follow the host's "Do not
+    /// disturb", or take that back.
+    SetDoNotDisturb {
+        /// Quiet when true.
         enabled: bool,
     },
     /// Read the OpenGL driver games start with.
@@ -552,6 +563,9 @@ pub struct ControlResponse {
     /// What NFC in Android does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nfc: Option<NfcState>,
+    /// Android is quiet except for alarms and media.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub do_not_disturb: Option<bool>,
 }
 
 impl ControlResponse {
@@ -578,6 +592,7 @@ impl ControlResponse {
             games_driver: None,
             renderer: None,
             nfc: None,
+            do_not_disturb: None,
         }
     }
 }
@@ -828,6 +843,10 @@ impl Daemon {
             ControlRequest::SetAccentColor { srgb } => self.set_accent_color(peer_uid, srgb),
             ControlRequest::Nfc => self.nfc(peer_uid),
             ControlRequest::SetNfc { enabled } => self.set_nfc(peer_uid, enabled),
+            ControlRequest::DoNotDisturb => self.do_not_disturb(peer_uid),
+            ControlRequest::SetDoNotDisturb { enabled } => {
+                self.set_do_not_disturb(peer_uid, enabled)
+            }
             ControlRequest::GamesDriver => self.games_driver(peer_uid),
             ControlRequest::SetGamesDriver { driver } => self.set_games_driver(peer_uid, driver),
             ControlRequest::Renderer => self.renderer(peer_uid),
@@ -1183,6 +1202,7 @@ impl Daemon {
             games_driver: None,
             renderer: None,
             nfc: None,
+            do_not_disturb: None,
         })
     }
 
@@ -1222,6 +1242,7 @@ impl Daemon {
             games_driver: None,
             renderer: None,
             nfc: None,
+            do_not_disturb: None,
         })
     }
 
@@ -1300,6 +1321,7 @@ impl Daemon {
             games_driver: None,
             renderer: None,
             nfc: None,
+            do_not_disturb: None,
         })
     }
 
@@ -1651,6 +1673,7 @@ impl Daemon {
             games_driver: None,
             renderer: None,
             nfc: None,
+            do_not_disturb: None,
         })
     }
 
@@ -1691,6 +1714,12 @@ impl Daemon {
         active.ready_now()
     }
 
+    fn require_ready_android(&self, peer_uid: u32) -> Result<u32, ControlError> {
+        self.require_active_cell(peer_uid, None)?
+            .ready_now()?
+            .ok_or_else(|| ControlError::Invalid("Android is still starting".into()))
+    }
+
     fn nfc(&self, peer_uid: u32) -> Result<ControlResponse, ControlError> {
         let state = nfc::read(self.ready_android(peer_uid)?);
         Ok(self.nfc_response(state))
@@ -1710,6 +1739,28 @@ impl Daemon {
         let mut response = self.success(state.message());
         response.nfc = Some(state);
         response
+    }
+
+    fn do_not_disturb(&self, peer_uid: u32) -> Result<ControlResponse, ControlError> {
+        let quiet = do_not_disturb::read(self.require_ready_android(peer_uid)?)?;
+        let mut response = self.success(if quiet {
+            "Android is quiet except for alarms and media"
+        } else {
+            "Android is not quiet for the host"
+        });
+        response.do_not_disturb = Some(quiet);
+        Ok(response)
+    }
+
+    fn set_do_not_disturb(
+        &self,
+        peer_uid: u32,
+        enabled: bool,
+    ) -> Result<ControlResponse, ControlError> {
+        let message = do_not_disturb::set(self.require_ready_android(peer_uid)?, enabled)?;
+        let mut response = self.success(message);
+        response.do_not_disturb = Some(enabled);
+        Ok(response)
     }
 
     fn games_driver(&self, peer_uid: u32) -> Result<ControlResponse, ControlError> {
@@ -2810,6 +2861,7 @@ mod tests {
                         games_driver: None,
                         renderer: None,
                         nfc: None,
+                        do_not_disturb: None,
                     },
                 )
                 .unwrap();
@@ -2954,6 +3006,14 @@ mod tests {
         assert_eq!(
             parse(r#"{"command":"set_nfc","enabled":true}"#),
             ControlRequest::SetNfc { enabled: true }
+        );
+        assert_eq!(
+            parse(r#"{"command":"do_not_disturb"}"#),
+            ControlRequest::DoNotDisturb
+        );
+        assert_eq!(
+            parse(r#"{"command":"set_do_not_disturb","enabled":false}"#),
+            ControlRequest::SetDoNotDisturb { enabled: false }
         );
         let display = DisplayDensity {
             dpi: 360,

@@ -20,3 +20,35 @@ pub(super) fn run(pid: u32, seconds: u32, command: &[&str]) -> Result<String, Co
         .args(command);
     diagnostics::capture_with_stdin(&mut nsenter, Stdio::null())
 }
+
+/// Android's setting `key`; `unset` when it was never set.
+pub(super) fn setting(pid: u32, table: &str, key: &str, unset: i32) -> Result<i32, ControlError> {
+    let output = run(pid, 10, &["/system/bin/cmd", "settings", "get", table, key])?;
+    number(&output, unset).ok_or_else(|| {
+        ControlError::Invalid(format!(
+            "Android did not answer its setting {key}: {}",
+            output.trim()
+        ))
+    })
+}
+
+/// What `settings get` printed. Anything around it comes from the linker.
+fn number(output: &str, unset: i32) -> Option<i32> {
+    output.lines().find_map(|line| match line.trim() {
+        "null" => Some(unset),
+        line => line.parse().ok(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::number;
+
+    #[test]
+    fn a_setting_is_a_number_or_was_never_set() {
+        assert_eq!(number("3\n", 0), Some(3));
+        assert_eq!(number("WARNING: linker: x\n0\n", 1), Some(0));
+        assert_eq!(number("null\n", 1), Some(1));
+        assert_eq!(number("cmd: Can't find service: settings\n", 1), None);
+    }
+}
