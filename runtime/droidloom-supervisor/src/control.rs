@@ -635,19 +635,26 @@ impl ActiveCell {
     }
 
     /// Android's processes are killed, so what it still holds back is written
-    /// first, and the storage is on the disk before the stop is over: a host
-    /// that loses power right after finds it complete.
+    /// first.
     fn stop(&mut self) -> Result<(), ControlError> {
         if let Some(init) = self.ready_init.get()
             && let Err(error) = write_pending(init)
         {
             eprintln!("droidloomd: stopping Android without its last package changes: {error}");
         }
-        self.cell.stop().map_err(development_error)?;
+        self.cell.kill().map_err(development_error)?;
+        self.finish()
+    }
+
+    /// Android has ended, by a stop or on its own. What must not get lost comes
+    /// first: the host's copy of the list of apps, and the storage on the disk,
+    /// so that a host that loses power right after finds it complete. Removing
+    /// the cell's traces on the host comes last, for it can fail.
+    fn finish(&mut self) -> Result<(), ControlError> {
         if self.ready_init.get().is_some() {
             self.keep_app_list(false);
         }
-        fs::File::open(&self.spec.data_dir)
+        let written = fs::File::open(&self.spec.data_dir)
             .and_then(|storage| {
                 // SAFETY: the descriptor stays open for the call.
                 match unsafe { libc::syncfs(storage.as_raw_fd()) } {
@@ -655,7 +662,14 @@ impl ActiveCell {
                     _ => Err(io::Error::last_os_error()),
                 }
             })
-            .map_err(|source| io_error("write Android's storage to the disk", source))
+            .map_err(|source| io_error("write Android's storage to the disk", source));
+        let released = self.cell.release().map_err(development_error);
+        match (written, released) {
+            (Err(written), Err(released)) => {
+                Err(ControlError::Invalid(format!("{written}; {released}")))
+            }
+            (written, released) => written.and(released),
+        }
     }
 }
 
@@ -701,19 +715,19 @@ impl Daemon {
         let Some(active) = self.active.as_mut() else {
             return Ok(());
         };
-        match active.cell.try_wait().map_err(development_error) {
-            Ok(Some(status)) => {
-                self.last_exit = Some(format!("Android cell exited with {status}"));
-                self.active = None;
-            }
-            Ok(None) => {}
-            Err(error) => {
-                self.last_exit = Some(format!("Android cell teardown failed: {error}"));
-                self.active = None;
-                return Err(error);
-            }
-        }
-        Ok(())
+        let ended = match active.cell.try_wait().map_err(development_error) {
+            Ok(None) => return Ok(()),
+            Ok(Some(status)) => active.finish().map(|()| status),
+            Err(error) => Err(error),
+        };
+        self.active = None;
+        // A failed teardown also ends the daemon: systemd then empties its
+        // directory below /run, and the cell can start again.
+        self.last_exit = Some(match &ended {
+            Ok(status) => format!("Android cell exited with {status}"),
+            Err(error) => format!("Android cell teardown failed: {error}"),
+        });
+        ended.map(|_| ())
     }
 
     fn handle(
@@ -866,9 +880,30 @@ impl Daemon {
         };
         authorize_uid(peer_uid, active.spec.host_uid)?;
         let mut active = self.active.take().expect("active cell was just checked");
-        active.stop()?;
+        if let Err(error) = active.stop() {
+            if !matches!(active.cell.try_wait(), Ok(Some(_))) {
+                // Android still runs, and nothing else may touch its storage.
+                self.active = Some(active);
+            }
+            return Err(error);
+        }
         self.last_exit = None;
         Ok(self.success(format!("stopped cell {}", active.spec.id())))
+    }
+
+    /// Stops the cell for a request that goes on with the stopped Android. Once
+    /// Android has ended, what the stop could not remove is no reason to give
+    /// up and leave it off: the next start removes it, or names it.
+    fn stop_and_continue(&mut self, peer_uid: u32) -> Result<(), ControlError> {
+        match self.stop(peer_uid) {
+            Err(error) if self.active.is_none() => {
+                eprintln!("droidloomd: Android is stopped, but not cleanly: {error}");
+                self.progress
+                    .report(&format!("Android is stopped, but not cleanly: {error}"));
+                Ok(())
+            }
+            stopped => stopped.map(|_| ()),
+        }
     }
 
     /// Android's core process ends its boot again and again on a lost app
@@ -883,7 +918,10 @@ impl Daemon {
             .is_some_and(|active| app_list::lost(&active.spec.data_dir).is_some());
         if lost && let Some(mut active) = self.active.take() {
             self.last_exit = Some(error.to_string());
-            active.stop()?;
+            // The request's own error says what to do about the lost list.
+            if let Err(error) = active.stop() {
+                eprintln!("droidloomd: Android is stopped, but not cleanly: {error}");
+            }
         }
         Err(error)
     }
@@ -895,7 +933,7 @@ impl Daemon {
     ) -> Result<ControlResponse, ControlError> {
         load_authorized_spec(peer_uid, spec_path, &self.config.spec_directory)?;
         if self.active.is_some() {
-            self.stop(peer_uid)?;
+            self.stop_and_continue(peer_uid)?;
         }
         self.start(peer_uid, spec_path)
     }
@@ -934,7 +972,7 @@ impl Daemon {
         };
         if was_running {
             self.progress.report("Stopping Android...");
-            self.stop(peer_uid)?;
+            self.stop_and_continue(peer_uid)?;
         }
         self.progress.report(if restore {
             "Android is stopped. Unpacking and checking the backup..."
@@ -2660,6 +2698,10 @@ fn io_error(context: &str, source: io::Error) -> ControlError {
         source,
     }
 }
+
+#[cfg(test)]
+#[path = "cell_stop_tests.rs"]
+mod cell_stop_tests;
 
 #[cfg(test)]
 mod tests {

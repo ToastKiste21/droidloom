@@ -333,6 +333,18 @@ pub struct DevelopmentCell {
 }
 
 impl DevelopmentCell {
+    /// A cell of one plain process, without a network or ADB.
+    #[cfg(test)]
+    pub(crate) fn of_process(spec: CellSpec, child: Child) -> Self {
+        Self {
+            spec,
+            child,
+            network: None,
+            adb: None,
+            cleaned: false,
+        }
+    }
+
     /// Host PID of the exact `unshare` namespace owner.
     pub fn host_pid(&self) -> u32 {
         self.child.id()
@@ -340,20 +352,15 @@ impl DevelopmentCell {
 
     /// Return the child exit status without blocking.
     ///
-    /// Cleanup happens immediately once the child is observed to have exited.
+    /// The cell's host resources stay until [`Self::release`].
     ///
     /// # Errors
     ///
-    /// Returns process-wait or teardown failures.
+    /// Returns process-wait failures.
     pub fn try_wait(&mut self) -> Result<Option<ExitStatus>, DevelopmentError> {
-        let status = self
-            .child
+        self.child
             .try_wait()
-            .map_err(|source| io_error("poll Android namespace process", source))?;
-        if status.is_some() {
-            self.cleanup()?;
-        }
-        Ok(status)
+            .map_err(|source| io_error("poll Android namespace process", source))
     }
 
     /// Wait for Android init to exit and release every host resource.
@@ -366,22 +373,27 @@ impl DevelopmentCell {
             .child
             .wait()
             .map_err(|source| io_error("wait for Android namespace process", source))?;
-        self.cleanup()?;
+        self.release()?;
         Ok(status)
     }
 
-    /// Terminate the exact namespace owner, wait for PID-namespace teardown,
-    /// and release all host resources.
+    /// Terminate the exact namespace owner and wait for PID-namespace
+    /// teardown: from then on nothing writes to Android's storage.
     ///
     /// # Errors
     ///
-    /// Returns signal, wait, or teardown failures.
-    pub fn stop(&mut self) -> Result<(), DevelopmentError> {
-        stop_namespace_owner(&mut self.child)?;
-        self.cleanup()
+    /// Returns signal or wait failures.
+    pub fn kill(&mut self) -> Result<(), DevelopmentError> {
+        stop_namespace_owner(&mut self.child)
     }
 
-    fn cleanup(&mut self) -> Result<(), DevelopmentError> {
+    /// Release every host resource of a cell that has ended: ADB, the network
+    /// and the runtime directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first teardown failure, after trying all of it.
+    pub fn release(&mut self) -> Result<(), DevelopmentError> {
         if self.cleaned {
             return Ok(());
         }
@@ -409,7 +421,7 @@ impl Drop for DevelopmentCell {
         if self.cleaned {
             return;
         }
-        if let Err(error) = self.stop() {
+        if let Err(error) = self.kill().and_then(|()| self.release()) {
             eprintln!("droidloom-supervisor: best-effort cell teardown failed: {error}");
         }
     }
@@ -440,7 +452,7 @@ pub fn start_development_cell(
     let mut network = match DevelopmentNetwork::create(spec) {
         Ok(network) => network,
         Err(error) => {
-            cleanup_runtime_directory(spec)?;
+            report_leftovers(cleanup_runtime_directory(spec));
             return Err(error);
         }
     };
@@ -511,12 +523,18 @@ pub fn start_development_cell(
             })
         }
         Err(source) => {
-            let network_result = network.teardown();
-            let runtime_result = cleanup_runtime_directory(spec);
-            network_result?;
-            runtime_result?;
+            report_leftovers(network.teardown());
+            report_leftovers(cleanup_runtime_directory(spec));
             Err(io_error("execute networked unshare", source))
         }
+    }
+}
+
+/// A start that failed gives its own reason, not that of the cleanup after it:
+/// the next start repeats that and says what is in its way.
+fn report_leftovers(cleanup: Result<(), DevelopmentError>) {
+    if let Err(error) = cleanup {
+        eprintln!("droidloom-supervisor: cleanup after a failed start: {error}");
     }
 }
 

@@ -454,7 +454,8 @@ unlock or a fingerprint match stays with root:
   `/data/system/droidloom-app-list-lost`. The supervisor then stops the cell.
 - The supervisor keeps two generations of a complete `packages.xml` in
   `app-list` below the cell's data directory (root, 0700), taken once Android is
-  ready and after each clean stop. Before a start it looks at Android's copies.
+  ready and once it has ended, by a stop or on its own. Before a start it looks
+  at Android's copies.
   When all are damaged, or the last start left `droidloom-app-list-lost`, it
   puts its own copy at `packages.xml.good`, the last one Android tries, each
   generation once. With nothing left to offer it refuses the start until the
@@ -462,8 +463,11 @@ unlock or a fingerprint match stays with root:
 - Apps and private app data the list does not name go to
   `/data/droidloom-set-aside` (`app`, `user/ID`, `user_de/ID`), never deleted.
 - Before a stop the supervisor asks system_server to write its package lists
-  (`WRITE_PENDING`, framework op 14) for up to 3 seconds, and it writes the
-  storage to the disk (`syncfs`) before the stop is over.
+  (`WRITE_PENDING`, framework op 14) for up to 3 seconds. Once Android has
+  ended, it takes its copy of the list and writes the storage to the disk
+  (`syncfs`), and only then removes the cell's network and runtime directory: a
+  failure there fails the stop, but costs no data. What the directory can hold
+  is listed in `runtime_dir.rs`, which writers and the removal share.
 - Android's hidden credential is `credential` in the cell's data directory
   (root, 0600), outside Android's storage. The supervisor moves one an earlier
   release left at `data/system/droidloom/credential` there, without following
