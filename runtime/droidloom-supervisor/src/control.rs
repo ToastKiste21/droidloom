@@ -80,6 +80,9 @@ mod do_not_disturb;
 #[path = "show_password.rs"]
 mod show_password;
 
+#[path = "permissions.rs"]
+mod permissions;
+
 #[path = "time_zone.rs"]
 mod time_zone;
 
@@ -309,6 +312,9 @@ pub enum ControlRequest {
         /// Shown when true.
         enabled: bool,
     },
+    /// Open Android's own overview of its permissions and the apps that have
+    /// each, in a window.
+    OpenPermissions,
     /// Read the OpenGL driver games start with.
     GamesDriver,
     /// Keep an OpenGL driver for games; each takes it when it next starts.
@@ -865,6 +871,7 @@ impl Daemon {
             ControlRequest::SetShowPassword { enabled } => {
                 self.set_show_password(peer_uid, enabled)
             }
+            ControlRequest::OpenPermissions => self.open_permissions(peer_uid),
             ControlRequest::GamesDriver => self.games_driver(peer_uid),
             ControlRequest::SetGamesDriver { driver } => self.set_games_driver(peer_uid, driver),
             ControlRequest::Renderer => self.renderer(peer_uid),
@@ -1807,6 +1814,11 @@ impl Daemon {
         });
         response.show_password = Some(shown);
         response
+    }
+
+    fn open_permissions(&self, peer_uid: u32) -> Result<ControlResponse, ControlError> {
+        permissions::open(self.require_ready_android(peer_uid)?)?;
+        Ok(self.success("Android opens its permissions"))
     }
 
     fn games_driver(&self, peer_uid: u32) -> Result<ControlResponse, ControlError> {
@@ -3070,6 +3082,10 @@ mod tests {
             parse(r#"{"command":"set_show_password","enabled":true}"#),
             ControlRequest::SetShowPassword { enabled: true }
         );
+        assert_eq!(
+            parse(r#"{"command":"open_permissions"}"#),
+            ControlRequest::OpenPermissions
+        );
         let display = DisplayDensity {
             dpi: 360,
             initial_dpi: 408,
@@ -3348,6 +3364,11 @@ mod tests {
         let switch = request(&socket, &ControlRequest::SetNfc { enabled: true }).unwrap();
         assert!(!switch.ok);
         assert_eq!(switch.nfc, None);
+        // Asking for Android's permissions does not start it either.
+        let permissions = request(&socket, &ControlRequest::OpenPermissions).unwrap();
+        assert!(!permissions.ok);
+        assert_eq!(permissions.state, CellState::Stopped);
+        assert!(permissions.message.contains("not running"));
         // A cancelled report does not stop the daemon, nor start a cold cell.
         let diagnostics = ControlRequest::Diagnostics {
             package: None,

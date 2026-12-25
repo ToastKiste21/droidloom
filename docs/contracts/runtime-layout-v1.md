@@ -692,6 +692,11 @@ briefly shows characters typed into password fields, and answer in
 to the older one: a set changes all three, and the answer is true as soon as one
 is on. Both fail while Android is not ready, without waiting for it.
 
+`open_permissions` opens Android's own overview of its permissions, each with
+the apps that have it, in a new window that Android closes once it is hidden.
+It answers before the window is there, and fails while Android is not ready,
+without waiting for it or starting it.
+
 Boot waiting is bounded at 120 seconds, with short timeouts on readiness probes.
 Native framework replies have a 120-second deadline. Package-manager commands
 use 110 seconds. Timed-out subprocess groups receive
