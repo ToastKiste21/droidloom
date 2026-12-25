@@ -85,6 +85,12 @@ impl Roster {
             .then(|| &self.cameras[index])
     }
 
+    /// The first back camera's device number: the one the host's flash light
+    /// belongs to.
+    pub fn main_back(&self) -> Option<usize> {
+        self.cameras.iter().position(|camera| camera.facing == Facing::Back)
+    }
+
     /// Whether no camera is present.
     pub fn is_empty(&self) -> bool {
         !self.present.contains(&true)

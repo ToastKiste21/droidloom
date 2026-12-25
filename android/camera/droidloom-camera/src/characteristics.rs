@@ -144,16 +144,29 @@ fn as_i32(keys: &[u32]) -> Vec<i32> {
     keys.iter().map(|&key| i32::try_from(key).expect("tags fit i32")).collect()
 }
 
-/// The static metadata of `camera`.
-pub fn characteristics(camera: &Camera) -> Metadata {
+/// The host's flash light, as the camera beside it shows it to Android.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Flash {
+    /// Its brightest level.
+    pub max: i32,
+    /// The level a plain "on" lights it at.
+    pub usual: i32,
+}
+
+/// The static metadata of `camera`, with the `flash` light beside it.
+pub fn characteristics(camera: &Camera, flash: Option<Flash>) -> Metadata {
     let mut out = Metadata::new();
     let (width, height) = (int(camera.width), int(camera.height));
     // Off and fast, whatever is asked: braun processes as it does.
     out.set_u8(tags::COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES, &[0, 1]);
     // Off and auto.
     out.set_u8(tags::CONTROL_AE_AVAILABLE_ANTIBANDING_MODES, &[0, 3]);
-    // On.
-    out.set_u8(tags::CONTROL_AE_AVAILABLE_MODES, &[1]);
+    // On, and with a flash light on with it at each photo. Nothing tells
+    // Android how dark it is, so there is no automatic flash.
+    out.set_u8(
+        tags::CONTROL_AE_AVAILABLE_MODES,
+        if flash.is_some() { &[1, 3] } else { &[1] },
+    );
     out.set_i32(tags::CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES, &[15, 30, 30, 30]);
     out.set_i32(tags::CONTROL_AE_COMPENSATION_RANGE, &[0, 0]);
     out.set_rational(tags::CONTROL_AE_COMPENSATION_STEP, &[(1, 3)]);
@@ -177,7 +190,11 @@ pub fn characteristics(camera: &Camera) -> Metadata {
     // Auto.
     out.set_u8(tags::CONTROL_AVAILABLE_MODES, &[1]);
     out.set_u8(tags::EDGE_AVAILABLE_EDGE_MODES, &[0, 1]);
-    out.set_u8(tags::FLASH_INFO_AVAILABLE, &[0]);
+    out.set_u8(tags::FLASH_INFO_AVAILABLE, &[u8::from(flash.is_some())]);
+    if let Some(flash) = flash {
+        out.set_i32(tags::FLASH_INFO_STRENGTH_MAXIMUM_LEVEL, &[flash.max]);
+        out.set_i32(tags::FLASH_INFO_STRENGTH_DEFAULT_LEVEL, &[flash.usual]);
+    }
     out.set_i32(tags::JPEG_AVAILABLE_THUMBNAIL_SIZES, &[0, 0]);
     out.set_i32(tags::JPEG_MAX_SIZE, &[jpeg_max_size(camera)]);
     out.set_u8(
@@ -316,7 +333,7 @@ mod tests {
     #[test]
     fn keys_list_every_static_entry() {
         let back = camera(Facing::Back, 3072, 4096, true);
-        let metadata = characteristics(&back);
+        let metadata = characteristics(&back, Some(Flash { max: 7, usual: 4 }));
         let listed = metadata.i32s(tags::REQUEST_AVAILABLE_CHARACTERISTICS_KEYS).unwrap();
         let present = as_i32(&metadata.tags().collect::<Vec<_>>());
         assert_eq!(listed, present);
@@ -327,6 +344,8 @@ mod tests {
             assert!(keys.contains(&i32::try_from(tag).unwrap()), "{tag:#x}");
         }
         assert_eq!(Metadata::decode(&metadata.encode()).unwrap(), metadata);
+        assert_eq!(metadata.u8(tags::FLASH_INFO_AVAILABLE), Some(1));
+        assert_eq!(metadata.i32s(tags::FLASH_INFO_STRENGTH_MAXIMUM_LEVEL).unwrap(), [7]);
     }
 
     #[test]
@@ -335,7 +354,9 @@ mod tests {
         let sizes = stream_sizes(&front);
         assert!(sizes.contains(&(1080, 1920)));
         assert!(!sizes.contains(&(1920, 1080)));
-        let metadata = characteristics(&front);
+        let metadata = characteristics(&front, None);
+        assert_eq!(metadata.u8(tags::FLASH_INFO_AVAILABLE), Some(0));
+        assert_eq!(metadata.i32s(tags::FLASH_INFO_STRENGTH_MAXIMUM_LEVEL), None);
         assert_eq!(metadata.u8(tags::LENS_FACING), Some(0));
         let configurations = metadata.i32s(tags::SCALER_AVAILABLE_STREAM_CONFIGURATIONS).unwrap();
         assert_eq!(configurations.len(), (sizes.len() * 3 + 1) * 4);

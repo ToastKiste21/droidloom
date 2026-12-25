@@ -271,6 +271,12 @@ and reach Android when they change; the steps go on being counted while the
 panel is dark, as the chip does that by itself. Its own rotation of the display and turning the screen off on
 its face are off, as they would read the accelerometer whenever it is lit.
 
+The camera provider also asks for the host's flash light, the LEDs Denial's
+tile drives, and sets its level, up to the LED's `max_brightness` and never as
+a strobe. The light goes out with the connection that lit it and with the
+broker. To Android it belongs to the first back camera, as a torch and at
+photos that ask for a flash.
+
 GNSS clients start and stop location. While started, the broker holds
 dmail's `org.dmail.Location1.Start` on a private system-bus connection, so
 the modem's engine runs only while Android navigates and stops when the

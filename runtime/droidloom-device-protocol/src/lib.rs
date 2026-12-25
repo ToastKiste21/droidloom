@@ -17,6 +17,10 @@
 //! each time; the broker sends [`Message::SensorsSamples`] until the rates are
 //! all zero or the connection ends.
 //!
+//! The camera provider asks for the host's flash light with
+//! [`Message::TorchQuery`] and sets it with [`Message::TorchSet`], each with one
+//! reply. The light goes out with the connection that lit it.
+//!
 //! Credential prompts go the other way, from root's supervisor to the broker
 //! on their own socket: [`Message::CredentialAsk`] shows the host's sheet, the
 //! broker sends what the user typed as [`Message::CredentialSecret`] until the
@@ -65,6 +69,10 @@ const CAMERA_CONNECT: u32 = 18;
 const CAMERA_SESSION: u32 = 19;
 const CAMERA_UNAVAILABLE: u32 = 20;
 const CAMERA_WATCH: u32 = 21;
+const TORCH_QUERY: u32 = 22;
+const TORCH_LIGHT: u32 = 23;
+const TORCH_SET: u32 = 24;
+const TORCH_DONE: u32 = 25;
 const FINGERPRINT_QUERY: u32 = 32;
 const FINGERPRINT_READER: u32 = 33;
 const FINGERPRINT_VERIFY: u32 = 34;
@@ -367,6 +375,26 @@ pub enum Message {
     /// Android asks for the host's cameras now and on every change: a
     /// camera plugged in or unplugged.
     CameraWatch,
+    /// Android asks for the host's flash light.
+    TorchQuery,
+    /// The host's flash light.
+    TorchLight {
+        /// Its brightest level; 0 on a host without one.
+        max: u32,
+        /// The level the host itself lights it at, 1 to `max`.
+        usual: u32,
+    },
+    /// Light it at this level, or put it out at 0. It also goes out with the
+    /// connection.
+    TorchSet {
+        /// 0 to `max`.
+        level: u32,
+    },
+    /// Reply to [`Message::TorchSet`].
+    TorchDone {
+        /// The host did it.
+        done: bool,
+    },
     /// Android asks for the host's fingerprint reader.
     FingerprintQuery,
     /// The host's fingerprint reader.
@@ -786,6 +814,23 @@ impl Message {
             Message::CameraConnect => Writer::new(CAMERA_CONNECT),
             Message::CameraSession => Writer::new(CAMERA_SESSION),
             Message::CameraWatch => Writer::new(CAMERA_WATCH),
+            Message::TorchQuery => Writer::new(TORCH_QUERY),
+            Message::TorchLight { max, usual } => {
+                let mut writer = Writer::new(TORCH_LIGHT);
+                writer.u32(*max);
+                writer.u32(*usual);
+                writer
+            }
+            Message::TorchSet { level } => {
+                let mut writer = Writer::new(TORCH_SET);
+                writer.u32(*level);
+                writer
+            }
+            Message::TorchDone { done } => {
+                let mut writer = Writer::new(TORCH_DONE);
+                writer.u8(u8::from(*done));
+                writer
+            }
             Message::CameraUnavailable(reason) => {
                 let mut writer = Writer::new(CAMERA_UNAVAILABLE);
                 writer.text(reason);
@@ -1009,6 +1054,17 @@ impl Message {
             CAMERA_CONNECT => Message::CameraConnect,
             CAMERA_SESSION => Message::CameraSession,
             CAMERA_WATCH => Message::CameraWatch,
+            TORCH_QUERY => Message::TorchQuery,
+            TORCH_LIGHT => Message::TorchLight {
+                max: reader.u32()?,
+                usual: reader.u32()?,
+            },
+            TORCH_SET => Message::TorchSet {
+                level: reader.u32()?,
+            },
+            TORCH_DONE => Message::TorchDone {
+                done: reader.u8()? != 0,
+            },
             CAMERA_UNAVAILABLE => Message::CameraUnavailable(reader.text()?),
             FINGERPRINT_QUERY => Message::FingerprintQuery,
             FINGERPRINT_READER => {
@@ -1165,6 +1221,10 @@ mod tests {
             Message::CameraSession,
             Message::CameraUnavailable("braun is not installed".into()),
             Message::CameraWatch,
+            Message::TorchQuery,
+            Message::TorchLight { max: 7, usual: 4 },
+            Message::TorchSet { level: 4 },
+            Message::TorchDone { done: true },
             Message::FingerprintQuery,
             Message::FingerprintReader {
                 present: true,

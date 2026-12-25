@@ -9,6 +9,11 @@
 //! seconds later. The provider watches the broker's list and tells the
 //! camera service when a webcam is plugged in or unplugged.
 //!
+//! The host's flash light belongs to the first back camera. It burns as a
+//! torch, for an app that asks for it with or without the camera open, and
+//! at photos that ask for a flash; the broker puts it out when this service
+//! goes.
+//!
 //! One braun camera streams at a time, so every camera conflicts with every
 //! other. A host app that takes the camera ends the Android session with a
 //! device error, as an unplugged camera would.
@@ -24,7 +29,8 @@ use std::time::{Duration, Instant};
 
 use android_hardware_camera_common::aidl::android::hardware::camera::common::{
     CameraDeviceStatus::CameraDeviceStatus, CameraResourceCost::CameraResourceCost,
-    Status::Status as CameraStatus, VendorTagSection::VendorTagSection,
+    Status::Status as CameraStatus, TorchModeStatus::TorchModeStatus,
+    VendorTagSection::VendorTagSection,
 };
 use android_hardware_camera_device::aidl::android::hardware::camera::device::{
     BufferCache::BufferCache,
@@ -68,9 +74,9 @@ use android_hardware_graphics_common::aidl::android::hardware::graphics::common:
 use binder::{BinderFeatures, Interface, ProcessState, Status, Strong};
 use droidloom_camera::braun::{self, Reply};
 use droidloom_camera::characteristics::{
-    MAX_ZOOM, characteristics, default_request, stream_sizes,
+    Flash, MAX_ZOOM, characteristics, default_request, stream_sizes,
 };
-use droidloom_camera::control::Control;
+use droidloom_camera::control::{Control, FlashUse};
 use droidloom_camera::exif;
 use droidloom_camera::frame::{self, Plane, Source, Target};
 use droidloom_camera::metadata::Metadata;
@@ -89,6 +95,10 @@ const RETRY_EVERY: Duration = Duration::from_secs(2);
 /// holds the preview for about a second.
 const FRAME_WAIT: Duration = Duration::from_secs(5);
 const FENCE_WAIT_MS: i32 = 1000;
+/// How long braun meters the lit scene before a photo with flash.
+const FLASH_SETTLE: Duration = Duration::from_millis(700);
+/// Longest the flash light burns for one photo.
+const FLASH_LIMIT: Duration = Duration::from_secs(5);
 const MAX_PROCESSED_STREAMS: usize = 3;
 const MAX_BUFFERS: i32 = 4;
 const MAX_PHOTO_BUFFERS: i32 = 2;
@@ -135,6 +145,114 @@ fn list_cameras() -> Vec<Camera> {
     match ask_broker(&Message::CameraList) {
         Some((Message::Cameras(cameras), _)) => cameras,
         _ => Vec::new(),
+    }
+}
+
+/// The host's flash light, if it has one.
+fn find_flash() -> Option<Flash> {
+    let (Message::TorchLight { max, usual }, _) = ask_broker(&Message::TorchQuery)? else {
+        return None;
+    };
+    let max = i32::try_from(max).ok().filter(|max| *max > 0)?;
+    let usual = i32::try_from(usual).ok()?.clamp(1, max);
+    Some(Flash { max, usual })
+}
+
+#[derive(Default)]
+struct TorchState {
+    /// Lit through this connection; the light goes out with it.
+    link: Option<SeqPacket>,
+    /// The level an app chose, while its torch burns.
+    strength: Option<i32>,
+    /// A session has the camera, and with it the light.
+    session: bool,
+    callback: Option<Strong<dyn ICameraProviderCallback>>,
+}
+
+/// The flash light of the first back camera.
+struct Torch {
+    flash: Flash,
+    device: String,
+    state: Mutex<TorchState>,
+}
+
+impl Torch {
+    fn new(flash: Flash, device: String, callback: Option<Strong<dyn ICameraProviderCallback>>) -> Self {
+        Self { flash, device, state: Mutex::new(TorchState { callback, ..TorchState::default() }) }
+    }
+
+    /// Asks the broker for `level` on the connection that keeps it lit.
+    fn burn(state: &mut TorchState, level: i32) -> bool {
+        let level = u32::try_from(level).unwrap_or(0);
+        if level == 0 && state.link.is_none() {
+            return true;
+        }
+        // A broker that restarted left a dead connection: once more.
+        for _ in 0..2 {
+            if state.link.is_none() {
+                state.link = SeqPacket::connect(SOCKET)
+                    .ok()
+                    .filter(|link| link.set_io_timeout(Duration::from_secs(5)).is_ok());
+            }
+            let Some(link) = &state.link else {
+                return false;
+            };
+            let mut bytes = vec![0; MAX_RECORD];
+            let answer = link
+                .send_record(&Message::TorchSet { level }.encode(), &[])
+                .and_then(|()| link.receive_record_into(&mut bytes))
+                .ok()
+                .and_then(|record| Message::decode(record.bytes).ok());
+            if level == 0 || answer.is_none() {
+                state.link = None;
+            }
+            match answer {
+                Some(Message::TorchDone { done }) => return done,
+                // It went out with its connection.
+                None if level == 0 => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn tell(&self, state: &TorchState, status: TorchModeStatus) {
+        if let Some(callback) = &state.callback {
+            let _ = callback.torchModeStatusChange(&self.device, status);
+        }
+    }
+
+    /// An app's torch at `level`, the level it chose before or the usual
+    /// one; 0 puts it out.
+    fn switch(&self, level: Option<i32>) -> binder::Result<()> {
+        let mut state = lock(&self.state);
+        if state.session {
+            return camera_error(CameraStatus::CAMERA_IN_USE);
+        }
+        let level = level.unwrap_or_else(|| state.strength.unwrap_or(self.flash.usual));
+        if !Self::burn(&mut state, level) {
+            return camera_error(CameraStatus::INTERNAL_ERROR);
+        }
+        state.strength = (level > 0).then_some(level);
+        let status =
+            if level > 0 { TorchModeStatus::AVAILABLE_ON } else { TorchModeStatus::AVAILABLE_OFF };
+        self.tell(&state, status);
+        Ok(())
+    }
+
+    /// The camera was opened or closed: its light is the session's.
+    fn session(&self, open: bool) {
+        let mut state = lock(&self.state);
+        Self::burn(&mut state, 0);
+        state.strength = None;
+        state.session = open;
+        let status = if open { TorchModeStatus::NOT_AVAILABLE } else { TorchModeStatus::AVAILABLE_OFF };
+        self.tell(&state, status);
+    }
+
+    /// The session's light at `level`.
+    fn light(&self, level: i32) -> bool {
+        Self::burn(&mut lock(&self.state), level)
     }
 }
 
@@ -454,6 +572,13 @@ struct Worker {
     next_shot: u32,
     /// The camera was lost: every request fails from now on.
     lost: bool,
+    torch: Option<Arc<Torch>>,
+    /// The level the light burns at now.
+    lit: i32,
+    /// The level the last request's settings leave it at.
+    steady: i32,
+    /// The photo it burns for, and until when at most.
+    flashing: Option<(u32, Instant)>,
 }
 
 impl Worker {
@@ -483,15 +608,57 @@ impl Worker {
                     }
                 }
             }
+            if self.flashing.is_some_and(|(_, until)| Instant::now() > until) {
+                self.flash_over();
+            }
             let mut state = lock(&self.shared.state);
             state.busy = false;
             self.shared.changed.notify_all();
+        }
+        self.light(0);
+    }
+
+    fn light(&mut self, level: i32) {
+        let Some(torch) = &self.torch else {
+            return;
+        };
+        if level == self.lit {
+            return;
+        }
+        if torch.light(level) {
+            self.lit = level;
+        } else {
+            eprintln!("droidloom camera {}: no light from the flash", self.camera.id);
+        }
+    }
+
+    /// The photo is in, or failed: back to what the settings say.
+    fn flash_over(&mut self) {
+        self.flashing = None;
+        self.light(self.steady);
+    }
+
+    /// Lights the scene and lets braun meter it for a while.
+    fn flash(&mut self) -> Result<(), Lost> {
+        self.light(self.torch.as_ref().map_or(0, |torch| torch.flash.max));
+        let until = Instant::now() + FLASH_SETTLE;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            let preview = self.pump(left)?;
+            if let (Some(preview), Some(braun)) = (preview, &self.braun) {
+                braun.send(&braun::Request::Release(preview.slot), &[]);
+            }
         }
     }
 
     fn lose(&mut self, reason: &str) {
         eprintln!("droidloom camera {}: {reason}", self.camera.id);
         self.braun = None;
+        self.steady = 0;
+        self.flash_over();
         if !self.lost {
             self.lost = true;
             notify_error(&*self.callback, 0, -1, ErrorCode::ERROR_DEVICE);
@@ -526,11 +693,25 @@ impl Worker {
                         braun.send(&braun::Request::Release(old.slot), &[]);
                     }
                 }
-                Reply::Saved(shot) => self.photo_done(shot, None),
+                Reply::Saved(shot) => {
+                    self.dark_after(shot);
+                    self.photo_done(shot, None);
+                }
                 Reply::Failed(0, reason) => return Err(Lost::Gone(reason)),
-                Reply::Failed(shot, reason) => self.photo_done(shot, Some(&reason)),
-                Reply::Opened { .. } | Reply::Captured(_) => {}
+                Reply::Failed(shot, reason) => {
+                    self.dark_after(shot);
+                    self.photo_done(shot, Some(&reason));
+                }
+                Reply::Captured(shot) => self.dark_after(shot),
+                Reply::Opened { .. } => {}
             }
+        }
+    }
+
+    /// Photo `shot` needs no more light.
+    fn dark_after(&mut self, shot: u32) {
+        if self.flashing.is_some_and(|(flashing, _)| flashing == shot) {
+            self.flash_over();
         }
     }
 
@@ -562,7 +743,25 @@ impl Worker {
                 braun.send(&braun::Request::Focus(x, y), &[]);
             }
         }
-        let preview = match self.next_preview() {
+        let flash = if self.torch.is_some() { Control::flash(&settings) } else { FlashUse::Off };
+        self.steady = match (&self.torch, flash) {
+            (Some(torch), FlashUse::Torch) => torch.flash.usual,
+            _ => 0,
+        };
+        let photo = {
+            let state = lock(&self.shared.state);
+            request.outputs.iter().any(|output| state.streams.get(&output.stream).is_some_and(|stream| stream.blob))
+        };
+        let flash = photo && flash == FlashUse::Photo;
+        let lighting = if flash {
+            self.flash()
+        } else {
+            if self.flashing.is_none() {
+                self.light(self.steady);
+            }
+            Ok(())
+        };
+        let preview = match lighting.and_then(|()| self.next_preview()) {
             Ok(preview) => preview,
             Err(Lost::Late) => {
                 eprintln!("droidloom camera {}: no preview in time", self.camera.id);
@@ -598,10 +797,14 @@ impl Worker {
                 let photo_size = configured.and_then(|stream| stream.photo_size);
                 let degrees = Control::jpeg_orientation(&settings);
                 let orientation = exif::orientation(degrees);
-                if let Err(output) = self.shoot(frame_number, output, buffer_size, photo_size, orientation) {
-                    eprintln!("droidloom camera {}: braun was not asked for a photo", self.camera.id);
-                    errors.push(output.stream);
-                    returned.push(output.returned(false));
+                match self.shoot(frame_number, output, buffer_size, photo_size, orientation) {
+                    Ok(shot) if flash => self.flashing = Some((shot, Instant::now() + FLASH_LIMIT)),
+                    Ok(_) => {}
+                    Err(output) => {
+                        eprintln!("droidloom camera {}: braun was not asked for a photo", self.camera.id);
+                        errors.push(output.stream);
+                        returned.push(output.returned(false));
+                    }
                 }
                 continue;
             }
@@ -644,7 +847,11 @@ impl Worker {
         for stream in errors {
             notify_error(&*self.callback, frame_number, stream, ErrorCode::ERROR_BUFFER);
         }
-        let result = self.control.result(settings, timestamp);
+        if flash && self.flashing.is_none() {
+            self.flash_over();
+        }
+        let burned = self.torch.is_some().then_some(self.lit > 0);
+        let result = self.control.result(settings, timestamp, burned);
         send_result(
             &*self.callback,
             CaptureResult {
@@ -658,7 +865,7 @@ impl Worker {
         );
     }
 
-    /// Asks braun for a photo into `output`'s buffer.
+    /// Asks braun for a photo into `output`'s buffer; the photo's number.
     fn shoot(
         &mut self,
         frame: i32,
@@ -666,7 +873,7 @@ impl Worker {
         buffer_size: usize,
         size: Option<(u32, u32)>,
         orientation: u16,
-    ) -> Result<(), Output> {
+    ) -> Result<u32, Output> {
         // SAFETY: the name is a C string; the descriptor is checked below.
         let raw = unsafe { libc::memfd_create(c"droidloom-photo".as_ptr(), libc::MFD_CLOEXEC) };
         if raw < 0 {
@@ -684,7 +891,7 @@ impl Worker {
             return Err(output);
         }
         lock(&self.shared.state).photos.push_back(Photo { shot, frame, output, file, buffer_size, orientation });
-        Ok(())
+        Ok(shot)
     }
 
     /// braun wrote photo `shot`, or could not.
@@ -796,6 +1003,7 @@ struct Session {
     shared: Arc<Shared>,
     callback: Strong<dyn ICameraDeviceCallback>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    torch: Option<Arc<Torch>>,
 }
 
 impl Interface for Session {}
@@ -833,6 +1041,9 @@ impl Session {
         self.shared.changed.notify_all();
         if let Some(worker) = lock(&self.worker).take() {
             let _ = worker.join();
+            if let Some(torch) = &self.torch {
+                torch.session(false);
+            }
         }
     }
 }
@@ -978,13 +1189,14 @@ impl ICameraDeviceSession for Session {
 struct Device {
     camera: Camera,
     conflicting: Vec<String>,
+    torch: Option<Arc<Torch>>,
 }
 
 impl Interface for Device {}
 
 impl ICameraDevice for Device {
     fn getCameraCharacteristics(&self) -> binder::Result<CameraMetadata> {
-        Ok(CameraMetadata { metadata: characteristics(&self.camera).encode() })
+        Ok(CameraMetadata { metadata: characteristics(&self.camera, self.torch.as_ref().map(|torch| torch.flash)).encode() })
     }
 
     fn getPhysicalCameraCharacteristics(&self, _id: &str) -> binder::Result<CameraMetadata> {
@@ -1009,12 +1221,20 @@ impl ICameraDevice for Device {
             braun: None,
             next_shot: 1,
             lost: false,
+            torch: self.torch.clone(),
+            lit: 0,
+            steady: 0,
+            flashing: None,
         };
         let worker = thread::Builder::new()
             .name("camera-session".into())
             .spawn(move || worker.run())
             .map_err(|_| Status::new_service_specific_error(CameraStatus::INTERNAL_ERROR.0, None))?;
+        if let Some(torch) = &self.torch {
+            torch.session(true);
+        }
         let session = Session {
+            torch: self.torch.clone(),
             camera: self.camera.clone(),
             shared,
             callback: callback.clone(),
@@ -1030,16 +1250,26 @@ impl ICameraDevice for Device {
         unsupported()
     }
 
-    fn setTorchMode(&self, _on: bool) -> binder::Result<()> {
-        unsupported()
+    fn setTorchMode(&self, on: bool) -> binder::Result<()> {
+        match &self.torch {
+            Some(torch) => torch.switch(if on { None } else { Some(0) }),
+            None => unsupported(),
+        }
     }
 
-    fn turnOnTorchWithStrengthLevel(&self, _strength: i32) -> binder::Result<()> {
-        unsupported()
+    fn turnOnTorchWithStrengthLevel(&self, strength: i32) -> binder::Result<()> {
+        match &self.torch {
+            Some(torch) if (1..=torch.flash.max).contains(&strength) => torch.switch(Some(strength)),
+            Some(_) => illegal(),
+            None => unsupported(),
+        }
     }
 
     fn getTorchStrengthLevel(&self) -> binder::Result<i32> {
-        unsupported()
+        match &self.torch {
+            Some(torch) => Ok(lock(&torch.state).strength.unwrap_or(torch.flash.usual)),
+            None => unsupported(),
+        }
     }
 
     fn constructDefaultRequestSettings(&self, template: RequestTemplate) -> binder::Result<CameraMetadata> {
@@ -1067,6 +1297,24 @@ impl ICameraDevice for Device {
 struct ProviderState {
     roster: Roster,
     callback: Option<Strong<dyn ICameraProviderCallback>>,
+    /// The host's flash light and the device it belongs to.
+    torch: Option<(usize, Arc<Torch>)>,
+}
+
+impl ProviderState {
+    /// Gives the first back camera the host's flash light, once both are
+    /// there. Android keeps what a camera was when it was listed, so this
+    /// comes before the camera service hears of it.
+    fn find_torch(&mut self) {
+        if self.torch.is_none()
+            && let Some(index) = self.roster.main_back()
+            && let Some(flash) = find_flash()
+        {
+            eprintln!("droidloom camera: flash light with {} levels", flash.max);
+            let torch = Torch::new(flash, device_name(index), self.callback.clone());
+            self.torch = Some((index, Arc::new(torch)));
+        }
+    }
 }
 
 struct Provider(Arc<Mutex<ProviderState>>);
@@ -1089,6 +1337,9 @@ impl Provider {
                     let (changes, callback) = {
                         let mut state = lock(&state);
                         let changes = state.roster.update(cameras);
+                        if changes.iter().any(|change| matches!(change, Change::Present(_))) {
+                            state.find_torch();
+                        }
                         (changes, state.callback.clone())
                     };
                     for change in changes {
@@ -1111,7 +1362,11 @@ impl Provider {
 
 impl ICameraProvider for Provider {
     fn setCallback(&self, callback: &Strong<dyn ICameraProviderCallback>) -> binder::Result<()> {
-        lock(&self.0).callback = Some(callback.clone());
+        let mut state = lock(&self.0);
+        state.callback = Some(callback.clone());
+        if let Some((_, torch)) = &state.torch {
+            lock(&torch.state).callback = Some(callback.clone());
+        }
         Ok(())
     }
 
@@ -1131,7 +1386,8 @@ impl ICameraProvider for Provider {
         };
         let conflicting =
             state.roster.present().into_iter().filter(|other| *other != index).map(device_name).collect();
-        let device = Device { camera: camera.clone(), conflicting };
+        let torch = state.torch.as_ref().filter(|(of, _)| *of == index).map(|(_, torch)| torch.clone());
+        let device = Device { camera: camera.clone(), conflicting, torch };
         Ok(BnCameraDevice::new_binder(device, BinderFeatures::default()))
     }
 
@@ -1151,7 +1407,9 @@ impl ICameraProvider for Provider {
 fn main() {
     let cameras = list_cameras();
     eprintln!("droidloom camera: {} cameras", cameras.len());
-    let state = Arc::new(Mutex::new(ProviderState { roster: Roster::new(cameras), callback: None }));
+    let mut state = ProviderState { roster: Roster::new(cameras), callback: None, torch: None };
+    state.find_torch();
+    let state = Arc::new(Mutex::new(state));
     let watched = state.clone();
     thread::spawn(move || Provider::watch(watched));
     let provider = BnCameraProvider::new_binder(Provider(state), BinderFeatures::default());

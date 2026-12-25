@@ -18,6 +18,17 @@ mod ae_state {
 /// Frames a precapture sequence reports before converging.
 const PRECAPTURE_FRAMES: u32 = 2;
 
+/// What the settings of a request ask of the flash light.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FlashUse {
+    /// Nothing.
+    Off,
+    /// Burn as long as requests say so.
+    Torch,
+    /// Burn while a photo is taken.
+    Photo,
+}
+
 /// What braun is to do before the next frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Actions {
@@ -159,9 +170,22 @@ impl Control {
         )
     }
 
+    /// What `settings` ask of the flash light: `FLASH_MODE` torch, or an
+    /// exposure mode or `FLASH_MODE` that fires at photos.
+    pub fn flash(settings: &Metadata) -> FlashUse {
+        let always = settings.u8(tags::CONTROL_AE_MODE) == Some(3);
+        match settings.u8(tags::FLASH_MODE) {
+            Some(2) => FlashUse::Torch,
+            Some(1) => FlashUse::Photo,
+            _ if always => FlashUse::Photo,
+            _ => FlashUse::Off,
+        }
+    }
+
     /// The result of a request whose settings `request` returned, its frame
-    /// taken at `timestamp` on `CLOCK_BOOTTIME`.
-    pub fn result(&self, mut settings: Metadata, timestamp: i64) -> Metadata {
+    /// taken at `timestamp` on `CLOCK_BOOTTIME`. `flash` says whether the
+    /// camera's flash light burned, or `None` without one.
+    pub fn result(&self, mut settings: Metadata, timestamp: i64, flash: Option<bool>) -> Metadata {
         let ae = if settings.u8(tags::CONTROL_AE_MODE) == Some(0) {
             ae_state::INACTIVE
         } else if self.precapture_left > 0 {
@@ -176,8 +200,15 @@ impl Control {
         settings.set_u8(tags::CONTROL_AE_STATE, &[ae]);
         settings.set_u8(tags::CONTROL_AF_STATE, &[self.af_state]);
         settings.set_u8(tags::CONTROL_AWB_STATE, &[awb]);
-        // Unavailable.
-        settings.set_u8(tags::FLASH_STATE, &[0]);
+        // Unavailable, ready or fired.
+        settings.set_u8(
+            tags::FLASH_STATE,
+            &[match flash {
+                None => 0,
+                Some(false) => 2,
+                Some(true) => 3,
+            }],
+        );
         // Stationary; braun moves the lens between frames.
         settings.set_u8(tags::LENS_STATE, &[0]);
         settings.set_f32(tags::LENS_FOCUS_DISTANCE, &[0.0]);
@@ -219,7 +250,7 @@ mod tests {
         let (actions, echoed) = control.request(start);
         assert_eq!(actions.focus, Some((0.25, 0.125)));
         assert_eq!(echoed.u8(tags::CONTROL_AF_TRIGGER), Some(trigger::START));
-        let result = control.result(echoed, 7);
+        let result = control.result(echoed, 7, None);
         assert_eq!(result.u8(tags::CONTROL_AF_STATE), Some(af_state::ACTIVE_SCAN));
         for _ in 0..FOCUS_SCAN_FRAMES {
             let (actions, echoed) = control.request(Metadata::new());
@@ -247,7 +278,7 @@ mod tests {
         zoomed.set_i32(tags::SCALER_CROP_REGION, &[768, 1024, 1536, 2048]);
         let (actions, echoed) = control.request(zoomed);
         assert_eq!(actions.zoom, Some(2.0));
-        let result = control.result(echoed, 1);
+        let result = control.result(echoed, 1, None);
         assert_eq!(result.i32s(tags::SCALER_CROP_REGION).unwrap(), [768, 1024, 1536, 2048]);
         let (actions, _) = control.request(Metadata::new());
         assert_eq!(actions.zoom, None);
@@ -257,16 +288,34 @@ mod tests {
     }
 
     #[test]
+    fn the_flash_follows_the_settings() {
+        let mut wanted = settings(af_mode::OFF, trigger::IDLE);
+        assert_eq!(Control::flash(&wanted), FlashUse::Off);
+        wanted.set_u8(tags::CONTROL_AE_MODE, &[3]);
+        assert_eq!(Control::flash(&wanted), FlashUse::Photo);
+        wanted.set_u8(tags::FLASH_MODE, &[2]);
+        assert_eq!(Control::flash(&wanted), FlashUse::Torch);
+        wanted.set_u8(tags::CONTROL_AE_MODE, &[1]);
+        wanted.set_u8(tags::FLASH_MODE, &[1]);
+        assert_eq!(Control::flash(&wanted), FlashUse::Photo);
+        let control = Control::new(3072, 4096, true);
+        for (burned, state) in [(None, 0), (Some(false), 2), (Some(true), 3)] {
+            let result = control.result(wanted.clone(), 0, burned);
+            assert_eq!(result.u8(tags::FLASH_STATE), Some(state));
+        }
+    }
+
+    #[test]
     fn precapture_converges() {
         let mut control = Control::new(3072, 4096, true);
         let mut start = settings(af_mode::OFF, trigger::IDLE);
         start.set_u8(tags::CONTROL_AE_PRECAPTURE_TRIGGER, &[trigger::START]);
         let (_, echoed) = control.request(start);
-        assert_eq!(control.result(echoed, 0).u8(tags::CONTROL_AE_STATE), Some(ae_state::PRECAPTURE));
+        assert_eq!(control.result(echoed, 0, None).u8(tags::CONTROL_AE_STATE), Some(ae_state::PRECAPTURE));
         let mut last = None;
         for _ in 0..PRECAPTURE_FRAMES {
             last = Some(control.request(Metadata::new()).1);
         }
-        assert_eq!(control.result(last.unwrap(), 0).u8(tags::CONTROL_AE_STATE), Some(ae_state::CONVERGED));
+        assert_eq!(control.result(last.unwrap(), 0, None).u8(tags::CONTROL_AE_STATE), Some(ae_state::CONVERGED));
     }
 }

@@ -23,6 +23,7 @@ mod credential;
 mod fingerprint;
 mod location;
 mod sensors;
+mod torch;
 mod webcam;
 
 use std::collections::HashMap;
@@ -52,8 +53,9 @@ const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 /// times, as it finds cameras whose drivers load late.
 const BRAUN_RETRY_EVERY: Duration = Duration::from_secs(2);
 const BRAUN_RETRIES: u32 = 30;
-/// Android has one vibrator, camera, fingerprint, GNSS and sensor service; leave room for restarts.
-const MAX_CLIENTS: usize = 10;
+/// Android's services hold up to ten connections at once, two of them the
+/// camera provider's; leave room for restarts.
+const MAX_CLIENTS: usize = 16;
 
 #[derive(Parser)]
 #[command(
@@ -369,6 +371,9 @@ fn serve(socket: &SeqPacket, endpoint: Endpoint, haptics: &Haptics, bus: &Bus) -
                 send(socket, &Message::Cameras(cameras))?;
             }
             (Endpoint::Camera, Message::CameraWatch) => return watch_cameras(socket, bus),
+            (Endpoint::Camera, torch @ (Message::TorchQuery | Message::TorchSet { .. })) => {
+                return torch::serve(socket, torch, bus);
+            }
             (Endpoint::Camera, Message::CameraConnect) => {
                 let session = if webcam::braun_installed() {
                     braun_session(bus)
@@ -536,6 +541,7 @@ fn run(arguments: &Arguments) -> io::Result<()> {
     check_peer_uid_mapping(&mapping, arguments.location_uid)?;
     check_peer_uid_mapping(&mapping, arguments.brightness_uid)?;
     check_peer_uid_mapping(&mapping, arguments.sensors_uid)?;
+    end_on_request()?;
     let listeners = listeners(arguments)?;
     if listeners.is_empty() {
         return Err(io::Error::other("no device socket to serve"));
@@ -614,6 +620,34 @@ fn run(arguments: &Arguments) -> io::Result<()> {
             .map_err(|_| io::Error::other("accept thread panicked"))??;
     }
     Ok(())
+}
+
+/// Ends the broker on systemd's request, with the flash light out.
+fn end_on_request() -> io::Result<()> {
+    // SAFETY: a zeroed set is valid storage; every call gets pointers to live
+    // storage, and the set is blocked before any other thread exists.
+    let signals = unsafe {
+        let mut signals: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&raw mut signals);
+        libc::sigaddset(&raw mut signals, libc::SIGTERM);
+        libc::sigaddset(&raw mut signals, libc::SIGINT);
+        let error =
+            libc::pthread_sigmask(libc::SIG_BLOCK, &raw const signals, std::ptr::null_mut());
+        if error != 0 {
+            return Err(io::Error::from_raw_os_error(error));
+        }
+        signals
+    };
+    std::thread::Builder::new()
+        .name("signals".into())
+        .spawn(move || {
+            let mut signal = 0;
+            // SAFETY: both pointers are to this thread's live storage.
+            while unsafe { libc::sigwait(&raw const signals, &raw mut signal) } != 0 {}
+            torch::put_out();
+            std::process::exit(0);
+        })
+        .map(drop)
 }
 
 fn main() {
