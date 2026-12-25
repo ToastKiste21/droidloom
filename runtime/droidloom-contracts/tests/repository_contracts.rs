@@ -398,6 +398,37 @@ fn android_vendor_build_uses_the_safe_rust_composer_core() {
     }
 }
 
+/// The HAL is C++ and writes the broker's record out. It may say that a card
+/// came and nothing more.
+#[test]
+fn the_nfc_hal_sends_the_brokers_record_for_a_card() {
+    let patch = fs::read_to_string(
+        repository_root().join("android/aosp-patches/0051-st-nfc-card-sign.patch"),
+    )
+    .expect("read NFC HAL patch");
+    let (_, after) = patch
+        .split_once("static const uint8_t record[] = {")
+        .expect("the HAL's record");
+    let (record, _) = after.split_once("};").expect("the end of the HAL's record");
+    let bytes: Vec<u8> = record
+        .split(',')
+        .map(|byte| byte.trim_matches(|c: char| c == '+' || c.is_whitespace()))
+        .map(|byte| match byte.strip_prefix("0x") {
+            Some(hex) => u8::from_str_radix(hex, 16).expect("a hexadecimal byte"),
+            None if byte.starts_with('\'') => byte.as_bytes()[1],
+            None => byte.parse().expect("a byte"),
+        })
+        .collect();
+    // droidloom_device_protocol::Message::NfcCard.
+    assert_eq!(bytes, *b"DLDEV001\xa0\0\0\0");
+    let supervisor = fs::read_to_string(
+        repository_root().join("runtime/droidloom-supervisor/src/development.rs"),
+    )
+    .expect("read supervisor");
+    assert!(patch.contains("\"/dev/socket/droidloom/nfc\""));
+    assert!(supervisor.contains("| \"nfc\"\n"));
+}
+
 #[test]
 fn native_targeted_input_keeps_the_boot_framework_abi_untouched() {
     let root = repository_root();

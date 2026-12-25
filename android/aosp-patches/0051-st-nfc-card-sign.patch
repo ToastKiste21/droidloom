@@ -1,0 +1,606 @@
+diff --git a/st21nfc/Android.bp b/st21nfc/Android.bp
+index 3bbed64..e5f3823 100644
+--- a/st21nfc/Android.bp
++++ b/st21nfc/Android.bp
+@@ -63,3 +63,14 @@ cc_library_shared {
+         "libutils",
+     ],
+ }
++
++cc_test_host {
++    name: "nfc_nci.st21nfc.card_arrival_test",
++    srcs: ["tests/card_arrival_test.cc"],
++    local_include_dirs: ["include"],
++    cflags: [
++        "-Wall",
++        "-Werror",
++        "-Wextra",
++    ],
++}
+diff --git a/st21nfc/hal/halcore.cc b/st21nfc/hal/halcore.cc
+index 713eb25..1dc2146 100644
+--- a/st21nfc/hal/halcore.cc
++++ b/st21nfc/hal/halcore.cc
+@@ -24,9 +24,12 @@
+ #include <semaphore.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/socket.h>
++#include <sys/un.h>
+ #include <unistd.h>
+ 
+ #include "android_logmsg.h"
++#include "card_arrival.h"
+ #include "hal_fd.h"
+ #include "halcore_private.h"
+ #include "st21nfc_dev.h"
+@@ -53,6 +56,32 @@ uint8_t NCI_ANDROID_GET_CAPS_RSP[] = {
+     0x05, 0x01, 0x01   // Polling loop annotations
+ };
+ 
++// Whether a card is at the phone. Only the worker thread uses it while the HAL
++// is open.
++static CardArrival card_arrival;
++
++static uint64_t NowMs() {
++  struct timespec now;
++  clock_gettime(CLOCK_MONOTONIC, &now);
++  return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
++}
++
++// Tells the host's device broker that a card came, and nothing about it, for a
++// sign the person feels. NFC never waits for that and does not mind when nobody
++// listens.
++static void ReportCard() {
++  // DLDEV001, NfcCard: runtime/droidloom-device-protocol.
++  static const uint8_t record[] = {'D', 'L', 'D',  'E', 'V', '0',
++                                   '0', '1', 0xa0, 0,   0,   0};
++  struct sockaddr_un broker = {AF_UNIX, "/dev/socket/droidloom/nfc"};
++  int link = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
++  if (link < 0) return;
++  if (connect(link, (struct sockaddr*)&broker, sizeof(broker)) == 0) {
++    (void)send(link, record, sizeof(record), MSG_NOSIGNAL);
++  }
++  close(link);
++}
++
+ /**************************************************************************************************
+  *
+  *                                      Private API Declaration
+@@ -143,6 +172,7 @@ void HalCoreCallback(void* context, uint32_t event, const void* d,
+         I2cWriteCmd(&cmd, sizeof(cmd));
+         I2cWriteCmd((const uint8_t*)&length, sizeof(length));
+         I2cWriteCmd(data, length);
++        card_arrival.Sent(data, length, NowMs());
+       }
+       break;
+ 
+@@ -158,7 +188,12 @@ void HalCoreCallback(void* context, uint32_t event, const void* d,
+         rf_deactivate_delay = false;
+       }
+ 
+-      dev->p_data_cback(length, (uint8_t*)data);
++      {
++        // Read first: the callback changes some messages in place.
++        const bool card_came = card_arrival.Received(data, length, NowMs());
++        dev->p_data_cback(length, (uint8_t*)data);
++        if (card_came) ReportCard();
++      }
+       break;
+ 
+     case HAL_EVENT_ERROR:
+@@ -241,6 +276,7 @@ HALHANDLE HalCreate(void* context, HAL_CALLBACK callback, uint32_t flags) {
+   inst->ringReadPos = 0;
+   inst->ringWritePos = 0;
+   inst->timeout = HAL_SLEEP_TIMER_DURATION;
++  card_arrival = CardArrival();
+ 
+   inst->bufferData = (HalBuffer*)calloc(NUM_BUFFERS, sizeof(HalBuffer));
+   if (!inst->bufferData) {
+diff --git a/st21nfc/include/card_arrival.h b/st21nfc/include/card_arrival.h
+new file mode 100644
+index 0000000..08d83cd
+--- /dev/null
++++ b/st21nfc/include/card_arrival.h
+@@ -0,0 +1,111 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++#ifndef ST21NFC_CARD_ARRIVAL_H_
++#define ST21NFC_CARD_ARRIVAL_H_
++
++#include <stddef.h>
++#include <stdint.h>
++
++// Tells from the NCI messages between Android's stack and the chip when a card
++// newly comes to the phone. It looks at the kind of message and at the RF
++// technology and protocol, never at what identifies the card or is on it.
++//
++// A card that stays is activated again and again: by presence checks, by a
++// reader app that restarts the search, or once Android goes on searching after
++// a pause. So it counts as gone only when the chip searched for kAwayMs in all
++// without finding one. While the chip does not search nobody can tell, and the
++// card is taken to be still there.
++class CardArrival {
++ public:
++  // Two rounds of the search, which starts anew every 500 ms, and five of a
++  // reader app's.
++  static constexpr uint64_t kAwayMs = 1000;
++  // A search that ends sooner may have missed a card that is there.
++  static constexpr uint64_t kOneRoundMs = 100;
++
++  // The stack sends `m` to the chip.
++  void Sent(const uint8_t* m, size_t len, uint64_t now_ms) {
++    if (len < 3) return;
++    if (m[0] == 0x20 && m[1] == 0x00) {  // CORE_RESET_CMD
++      discovering_ = false;
++      if (len > 3 && m[3] == 0x01) allowed_ = true;  // settings go back, too
++    } else if (m[0] == 0x20 && m[1] == 0x02) {       // CORE_SET_CONFIG_CMD
++      // Id, length and value of each. CON_DISCOVERY_PARAM is how Android stops
++      // the search while the screen is off or it does not know the card.
++      for (size_t i = 4; i + 2 < len; i += 2 + m[i + 1]) {
++        if (m[i] == 0x02 && m[i + 1] == 1) allowed_ = m[i + 2] & 0x01;
++      }
++    } else if (m[0] == 0x21 && m[1] == 0x03) {  // RF_DISCOVER_CMD
++      polls_ = false;
++      for (size_t i = 4; i + 1 < len; i += 2) polls_ |= !Listens(m[i]);
++    } else if (m[0] == 0x21 && m[1] == 0x06) {  // RF_DEACTIVATE_CMD
++      searches_next_ = len > 3 && m[3] == 0x03;
++    } else {
++      return;
++    }
++    Update(now_ms);
++  }
++
++  // The chip sends `m`. True when a card newly came.
++  bool Received(const uint8_t* m, size_t len, uint64_t now_ms) {
++    if (len < 3) return false;
++    bool card = false;
++    if (m[0] == 0x60 && m[1] == 0x00) {  // CORE_RESET_NTF
++      discovering_ = false;
++    } else if (m[0] == 0x41 && m[1] == 0x03) {  // RF_DISCOVER_RSP
++      if (len > 3 && m[3] == 0x00) discovering_ = true;
++    } else if (m[0] == 0x61 && m[1] == 0x03) {  // RF_DISCOVER_NTF: several
++      discovering_ = false;
++    } else if (m[0] == 0x61 && m[1] == 0x05) {  // RF_INTF_ACTIVATED_NTF
++      discovering_ = false;
++      // Not when the phone is the card, and not a device that speaks NFC-DEP.
++      card = allowed_ && len > 6 && !Listens(m[6]) && m[5] != 0x05;
++    } else if (m[0] == 0x61 && m[1] == 0x06) {  // RF_DEACTIVATE_NTF
++      discovering_ = len > 3 && m[3] == 0x03;
++    } else if (m[0] == 0x41 && m[1] == 0x06) {  // RF_DEACTIVATE_RSP
++      // No notification follows when no card was active.
++      if (len > 3 && m[3] == 0x00) discovering_ = searches_next_;
++    } else {
++      return false;
++    }
++    Update(now_ms);
++    if (!card) return false;
++    const bool newly = !present_ || searched_ms_ >= kAwayMs;
++    present_ = true;
++    searched_ms_ = 0;
++    return newly;
++  }
++
++ private:
++  static bool Listens(uint8_t technology_and_mode) {
++    return technology_and_mode & 0x80;
++  }
++
++  void Update(uint64_t now_ms) {
++    const bool searching = discovering_ && polls_ && allowed_;
++    if (searching == searching_) return;
++    searching_ = searching;
++    if (searching) {
++      since_ms_ = now_ms;
++    } else if (now_ms - since_ms_ >= kOneRoundMs) {
++      searched_ms_ += now_ms - since_ms_;
++    }
++  }
++
++  // The chip runs the search it was asked for
++  bool discovering_ = false;
++  // or will once the card active now is let go.
++  bool searches_next_ = false;
++  // It looks for cards and not only for readers,
++  bool polls_ = false;
++  // and its settings let it.
++  bool allowed_ = true;
++  // All three, and since when.
++  bool searching_ = false;
++  uint64_t since_ms_ = 0;
++  // How long it searched since the last card.
++  uint64_t searched_ms_ = 0;
++  // A card came and is not known to be gone.
++  bool present_ = false;
++};
++
++#endif  // ST21NFC_CARD_ARRIVAL_H_
+diff --git a/st21nfc/tests/card_arrival_test.cc b/st21nfc/tests/card_arrival_test.cc
+new file mode 100644
+index 0000000..1348322
+--- /dev/null
++++ b/st21nfc/tests/card_arrival_test.cc
+@@ -0,0 +1,384 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++
++// Replays the NCI traffic of Android's stack (libnfc-nci) with made-up cards
++// and counts how often a card is said to have newly come.
++
++#include "card_arrival.h"
++
++#include <gtest/gtest.h>
++
++#include <random>
++#include <vector>
++
++namespace {
++
++constexpr uint8_t kPollA = 0x00, kPollB = 0x01, kPollF = 0x02, kPollV = 0x06;
++constexpr uint8_t kListenA = 0x80, kListenB = 0x81, kListenF = 0x82;
++constexpr uint8_t kT2t = 0x02, kIsoDep = 0x04, kNfcDep = 0x05, kMifare = 0x80;
++constexpr uint8_t kIdle = 0, kSleep = 1, kDiscovery = 3;
++
++class CardArrivalTest : public testing::Test {
++ protected:
++  void After(uint64_t ms) { now_ += ms; }
++  void Send(std::vector<uint8_t> m) { arrival_.Sent(m.data(), m.size(), now_); }
++  void Get(std::vector<uint8_t> m) {
++    signs_ += arrival_.Received(m.data(), m.size(), now_);
++  }
++
++  void Discover(std::vector<uint8_t> technologies = {kPollA, kPollB, kPollF,
++                                                     kPollV}) {
++    std::vector<uint8_t> m = {0x21, 0x03, 0, (uint8_t)technologies.size()};
++    for (uint8_t t : technologies) m.insert(m.end(), {t, 0x01});
++    m[2] = m.size() - 3;
++    Send(m);
++    After(2);
++    Get({0x41, 0x03, 0x01, 0x00});
++  }
++  void Activate(uint8_t technology, uint8_t protocol) {
++    Get({0x61, 0x05, 0x14, 0x01, 0x01, protocol, technology, 0xff,
++         0x01, 0x0b, 0x44, 0x00, 0x07, 0x04,     0x11,       0x22,
++         0x33, 0x44, 0x55, 0x66, 0x00, 0x00,     0x00});
++  }
++  void LetGo(uint8_t type) {
++    Send({0x21, 0x06, 0x01, type});
++    After(3);
++    Get({0x41, 0x06, 0x01, 0x00});
++    Get({0x61, 0x06, 0x02, type, 0x00});
++  }
++  // While nothing is active the response is all there is.
++  void StopSearch() {
++    Send({0x21, 0x06, 0x01, kIdle});
++    After(1);
++    Get({0x41, 0x06, 0x01, 0x00});
++  }
++  void AllowSearch(bool on) {
++    Send({0x20, 0x02, 0x04, 0x01, 0x02, 0x01, (uint8_t)on});
++    After(1);
++    Get({0x40, 0x02, 0x02, 0x00, 0x00});
++  }
++  void Exchange() {
++    Send({0x00, 0x00, 0x02, 0x30, 0x00});
++    After(5);
++    Get({0x60, 0x06, 0x03, 0x01, 0x00, 0x01});
++    Get({0x00, 0x00, 0x03, 0x61, 0x05, 0x00});  // data, not a notification
++  }
++
++  CardArrival arrival_;
++  uint64_t now_ = 5'000'000;
++  int signs_ = 0;
++};
++
++TEST_F(CardArrivalTest, OneSignWhenACardComes) {
++  Discover();
++  After(4000);
++  EXPECT_EQ(signs_, 0);
++  Activate(kPollA, kT2t);
++  EXPECT_EQ(signs_, 1);
++}
++
++TEST_F(CardArrivalTest, EveryKindOfCardCounts) {
++  for (uint8_t technology : {kPollA, kPollB, kPollF, kPollV, (uint8_t)0x70}) {
++    arrival_ = CardArrival();
++    signs_ = 0;
++    Discover();
++    After(50);
++    Activate(technology, kIsoDep);
++    EXPECT_EQ(signs_, 1) << (int)technology;
++  }
++}
++
++// No app takes the card: Android stops the search for two seconds, after ten
++// such cards for ten, and finds the same card right after.
++TEST_F(CardArrivalTest, ACardThatStaysIsSaidOnce) {
++  Discover();
++  After(300);
++  for (int found = 0; found < 60; found++) {
++    Activate(kPollA, kMifare);
++    for (int i = 0; i < 20; i++) Exchange();
++    AllowSearch(false);
++    LetGo(kDiscovery);
++    After(found < 10 ? 2000 : 10000);
++    AllowSearch(true);
++    After(found % 5 * 90);
++  }
++  EXPECT_EQ(signs_, 1);
++}
++
++TEST_F(CardArrivalTest, ACardThatWentAndCameIsSaidAgain) {
++  Discover();
++  for (int i = 1; i <= 5; i++) {
++    After(1500);
++    Activate(kPollA, kT2t);
++    Exchange();
++    LetGo(kDiscovery);
++    EXPECT_EQ(signs_, i);
++  }
++  // Lost for a moment only, as when it slips on the back of the phone.
++  After(600);
++  Activate(kPollA, kT2t);
++  EXPECT_EQ(signs_, 5);
++}
++
++TEST_F(CardArrivalTest, AwayAddsUpOverSearches) {
++  Discover();
++  Activate(kPollA, kT2t);
++  LetGo(kDiscovery);
++  for (int i = 0; i < 4; i++) {
++    After(300);
++    StopSearch();
++    After(50);
++    Discover();
++  }
++  Activate(kPollA, kT2t);
++  EXPECT_EQ(signs_, 2);
++}
++
++// The stack puts the card to sleep and wakes it, eight times a second.
++TEST_F(CardArrivalTest, PresenceChecksAreNoNewCard) {
++  Discover();
++  After(100);
++  Activate(kPollA, kMifare);
++  for (int i = 0; i < 8 * 300; i++) {
++    After(125);
++    LetGo(kSleep);
++    Send({0x21, 0x04, 0x03, 0x01, kMifare, 0x80});
++    After(4);
++    Get({0x41, 0x04, 0x01, 0x00});
++    Activate(kPollA, kMifare);
++  }
++  EXPECT_EQ(signs_, 1);
++}
++
++// The other way it checks: back to idle, search anew.
++TEST_F(CardArrivalTest, PresenceChecksByANewSearchAreNoNewCard) {
++  Discover();
++  After(100);
++  Activate(kPollA, kMifare);
++  for (int i = 0; i < 8 * 300; i++) {
++    After(125);
++    LetGo(kIdle);
++    Discover();
++    After(i % 10 == 9 ? 220 : 40);
++    Activate(kPollA, kMifare);
++  }
++  EXPECT_EQ(signs_, 1);
++}
++
++TEST_F(CardArrivalTest, AReaderAppThatStartsOverIsNoNewCard) {
++  Discover();
++  After(700);
++  Activate(kPollB, kIsoDep);
++  for (int i = 0; i < 20 * 60; i++) {
++    Exchange();
++    LetGo(kIdle);
++    Discover({kPollB});
++    // Now and then it starts over before the chip looked at all.
++    if (i % 3 == 0) {
++      After(30);
++      StopSearch();
++      Discover({kPollB});
++    }
++    After(25);
++    Activate(kPollB, kIsoDep);
++  }
++  EXPECT_EQ(signs_, 1);
++}
++
++TEST_F(CardArrivalTest, SearchesTooShortToFindACardDoNotCount) {
++  Discover();
++  Activate(kPollA, kT2t);
++  LetGo(kIdle);
++  for (int i = 0; i < 100; i++) {
++    Discover();
++    After(60);
++    StopSearch();
++  }
++  Discover();
++  After(60);
++  Activate(kPollA, kT2t);
++  EXPECT_EQ(signs_, 1);
++}
++
++// An eID card: minutes of commands, the link lost and found again.
++TEST_F(CardArrivalTest, ALongExchangeHasOneSign) {
++  Discover({kPollA, kPollB});
++  After(2500);
++  for (int link = 0; link < 40; link++) {
++    Activate(kPollB, kIsoDep);
++    for (int i = 0; i < 200; i++) {
++      Exchange();
++      After(20);
++      Send({0x2f, 0x11, 0x00});
++      Get({0x4f, 0x11, 0x01, 0x00});
++      Get({0x6f, 0x11, 0x01, 0x01});
++    }
++    Get({0x61, 0x06, 0x02, kDiscovery, 0x02});  // link loss
++    After(190);
++  }
++  EXPECT_EQ(signs_, 1);
++  // The person takes it off, reads what to do next and puts it back.
++  After(5000);
++  Activate(kPollB, kIsoDep);
++  EXPECT_EQ(signs_, 2);
++}
++
++TEST_F(CardArrivalTest, NoSignWhenThePhoneIsTheCard) {
++  Discover({kPollA, kPollB, kListenA, kListenB, kListenF});
++  for (int i = 0; i < 10; i++) {
++    After(2000);
++    Get({0x61, 0x07, 0x01, 0x01});  // a terminal's field
++    for (uint8_t technology : {kListenA, kListenB, kListenF, (uint8_t)0x85}) {
++      Activate(technology, kIsoDep);
++      Exchange();
++      Get({0x61, 0x06, 0x02, kDiscovery, 0x02});
++    }
++    Get({0x61, 0x07, 0x01, 0x00});
++  }
++  EXPECT_EQ(signs_, 0);
++  After(200);
++  Activate(kPollA, kT2t);
++  EXPECT_EQ(signs_, 1);
++}
++
++TEST_F(CardArrivalTest, ADeviceThatIsNoCardHasNoSign) {
++  Discover();
++  After(500);
++  Activate(kPollA, kNfcDep);
++  EXPECT_EQ(signs_, 0);
++}
++
++// Android goes on "searching" with polling forbidden while the screen is off.
++TEST_F(CardArrivalTest, ACardLeftAtTheDarkPhoneStaysTheSameCard) {
++  Discover();
++  After(400);
++  Activate(kPollA, kT2t);
++  LetGo(kDiscovery);
++  for (int i = 0; i < 5; i++) {
++    AllowSearch(false);
++    StopSearch();
++    Discover();
++    After(3'600'000);
++    AllowSearch(true);
++    After(70);
++    Activate(kPollA, kT2t);
++    LetGo(kDiscovery);
++  }
++  EXPECT_EQ(signs_, 1);
++}
++
++TEST_F(CardArrivalTest, ACardHeldToTheDarkPhoneIsSaidOnceItIsLit) {
++  Discover();
++  After(5000);
++  AllowSearch(false);
++  After(60'000);
++  AllowSearch(true);
++  After(70);
++  Activate(kPollA, kT2t);
++  EXPECT_EQ(signs_, 1);
++}
++
++TEST_F(CardArrivalTest, NothingIsSaidWhileTheSearchIsForbidden) {
++  Discover();
++  AllowSearch(false);
++  Activate(kPollA, kT2t);
++  EXPECT_EQ(signs_, 0);
++}
++
++TEST_F(CardArrivalTest, ASearchForReadersAloneSaysNothingAboutCards) {
++  Discover();
++  After(300);
++  Activate(kPollA, kT2t);
++  LetGo(kIdle);
++  Discover({kListenA, kListenB});
++  After(60'000);
++  StopSearch();
++  Discover();
++  After(60);
++  Activate(kPollA, kT2t);
++  EXPECT_EQ(signs_, 1);
++}
++
++TEST_F(CardArrivalTest, SeveralCardsAtOnceAreOneSign) {
++  Discover();
++  After(300);
++  Get({0x61, 0x03, 0x0a, 0x01, kIsoDep, kPollA, 0x05, 0x44, 0, 0, 0, 0, 2});
++  Get({0x61, 0x03, 0x0a, 0x02, kT2t, kPollA, 0x05, 0x44, 0, 0, 0, 0, 0});
++  Send({0x21, 0x04, 0x03, 0x01, kIsoDep, 0x02});
++  Get({0x41, 0x04, 0x01, 0x00});
++  Activate(kPollA, kIsoDep);
++  LetGo(kSleep);
++  Send({0x21, 0x04, 0x03, 0x02, kT2t, 0x01});
++  Get({0x41, 0x04, 0x01, 0x00});
++  Activate(kPollA, kT2t);
++  EXPECT_EQ(signs_, 1);
++}
++
++// From the state after a choice between cards no notification says that the
++// search goes on.
++TEST_F(CardArrivalTest, TheSearchAfterAChoiceCounts) {
++  Discover();
++  Activate(kPollA, kT2t);
++  LetGo(kSleep);
++  Send({0x21, 0x06, 0x01, kDiscovery});
++  Get({0x41, 0x06, 0x01, 0x00});
++  After(1200);
++  Activate(kPollA, kT2t);
++  EXPECT_EQ(signs_, 2);
++}
++
++TEST_F(CardArrivalTest, ARefusedSearchIsNone) {
++  Discover();
++  Activate(kPollA, kT2t);
++  LetGo(kIdle);
++  Send({0x21, 0x03, 0x03, 0x01, kPollA, 0x01});
++  Get({0x41, 0x03, 0x01, 0x06});
++  After(5000);
++  Discover();
++  After(50);
++  Activate(kPollA, kT2t);
++  EXPECT_EQ(signs_, 1);
++}
++
++TEST_F(CardArrivalTest, SettingsAreReadToTheirEnd) {
++  Discover();
++  // Two others around it, then one that claims to be longer than the message.
++  Send({0x20, 0x02, 0x0a, 0x03, 0xa1, 0x01, 0x19, 0x02, 0x01, 0x00, 0x08, 0x01,
++        0x01});
++  Activate(kPollA, kT2t);
++  EXPECT_EQ(signs_, 0);
++  Send({0x20, 0x02, 0x05, 0x02, 0x00, 0xff, 0x02, 0x01});
++  Activate(kPollA, kT2t);
++  EXPECT_EQ(signs_, 0);
++  // The chip's settings go back to its own.
++  Send({0x20, 0x00, 0x01, 0x01});
++  Discover();
++  Activate(kPollA, kT2t);
++  EXPECT_EQ(signs_, 1);
++}
++
++TEST_F(CardArrivalTest, AnythingElseIsNoCard) {
++  std::mt19937 random(1);
++  for (int i = 0; i < 2'000'000; i++) {
++    std::vector<uint8_t> m(random() % 12);
++    for (uint8_t& b : m) b = random();
++    // Mostly headers that mean something.
++    static constexpr uint8_t kFirst[] = {0x20, 0x21, 0x40, 0x41, 0x60, 0x61};
++    if (m.size() > 1 && random() % 4) {
++      m[0] = kFirst[random() % 6];
++      m[1] = random() % 8;
++    }
++    now_ += random() % 700;
++    if (random() % 2) {
++      arrival_.Sent(m.data(), m.size(), now_);
++    } else if (arrival_.Received(m.data(), m.size(), now_)) {
++      ASSERT_GT(m.size(), 6u);
++      ASSERT_EQ(m[0], 0x61);
++      ASSERT_EQ(m[1], 0x05);
++      ASSERT_LT(m[6], 0x80);
++      signs_++;
++    }
++  }
++  EXPECT_GT(signs_, 10);
++}
++
++}  // namespace

@@ -177,6 +177,12 @@ host's driver has to refuse the commands that write its firmware or stored
 settings; the HAL's build never sends them. Android polls for tags only while
 its screen, which follows the host's, is on and unlocked.
 
+A runtime package may bring a newer build of the HAL's library
+`/vendor/lib64/nfc_nci.st21nfc.default.so` than the image it depends on has, as
+`/usr/lib/droidloom/nfc/SHA256.so`, named by the SHA-256 of the image's. With a
+controller the supervisor binds it over the image's, read-only, if that is the
+very file it was made for. Otherwise, or when that fails, the image's stays.
+
 The cell has no recovery system and no bootloader message block, so Android
 cannot erase itself. It does not try either: `droidloom-framework.rc` turns off
 RescueParty, which would restart Android and then ask for a factory reset when

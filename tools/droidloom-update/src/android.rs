@@ -430,6 +430,10 @@ const PATCHES: &[(&str, &str)] = &[
         "android/aosp-patches/0050-st-nfc-host-driver.patch",
     ),
     (
+        "hardware/st/nfc",
+        "android/aosp-patches/0051-st-nfc-card-sign.patch",
+    ),
+    (
         "frameworks/base",
         "android/framework/0001-droidloom-bottom-navigation-insets.patch",
     ),

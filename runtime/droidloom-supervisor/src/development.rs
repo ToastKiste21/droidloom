@@ -21,6 +21,7 @@ use std::process::{Child, ExitStatus};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::adb::AdbConnection;
@@ -834,6 +835,9 @@ pub fn enter_development_cell(spec: &CellSpec) -> Result<(), DevelopmentError> {
     }
     if let Err(error) = bind_nfc_features(spec, &root) {
         eprintln!("droidloom-supervisor: Android starts without NFC: {error}");
+    }
+    if let Err(error) = bind_nfc_library(&root) {
+        eprintln!("droidloom-supervisor: no vibration when a card comes: {error}");
     }
     let identity = crate::identity::host();
     for (source, target) in crate::app_properties::prepare(
@@ -1994,11 +1998,11 @@ fn create_private_dev(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
     }
     // Clipboard, notifications, media players and web links go to the presenter.
     // Audio, the GPU server and the device broker (haptics, camera,
-    // fingerprint, location, sensors, infrared, Bluetooth) are separate user brokers. The audio broker's
-    // media volume and the device broker's brightness are framework-only
-    // host channels. Their systemd-owned sockets
-    // survive broker restarts, preserving the inodes bind-mounted into the
-    // Android cell; droidloom.service restarts with the socket units.
+    // fingerprint, location, sensors, infrared, Bluetooth, NFC cards) are
+    // separate user brokers. The audio broker's media volume and the device
+    // broker's brightness are framework-only host channels. Their systemd-owned
+    // sockets survive broker restarts, preserving the inodes bind-mounted into
+    // the Android cell; droidloom.service restarts with the socket units.
     for name in [
         "clipboard",
         "notifications",
@@ -2015,6 +2019,7 @@ fn create_private_dev(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
         "sensors",
         "infrared",
         "bluetooth",
+        "nfc",
         "volume",
         "brightness",
     ] {
@@ -2040,6 +2045,7 @@ fn create_private_dev(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
                     | "sensors"
                     | "infrared"
                     | "bluetooth"
+                    | "nfc"
             ) {
                 root.join("dev/socket/droidloom").join(name)
             } else {
@@ -2464,6 +2470,11 @@ pub(crate) const NFC_FEATURES: &str = "vendor/etc/permissions/droidloom-nfc.xml"
 /// Android uses the controller only with this file on the host, so that loading
 /// the driver alone changes nothing in Android.
 pub(crate) const NFC_SWITCH: &str = "/etc/droidloom/nfc";
+/// The NFC HAL's library, below Android's root.
+const NFC_LIBRARY: &str = "vendor/lib64/nfc_nci.st21nfc.default.so";
+/// Builds of it the runtime package has in place of an image's, each named by
+/// the SHA-256 of the one it replaces.
+const NFC_LIBRARIES: &str = "/usr/lib/droidloom/nfc";
 /// With this file on the host Android may also act as a contactless card.
 const NFC_CARD_EMULATION: &str = "/etc/droidloom/nfc-card-emulation";
 /// Android's `system` user and `vpn` group.
@@ -2523,6 +2534,30 @@ fn bind_nfc_features(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErro
     .map_err(|source| io_error("write Android NFC features", source))?;
     set_mode(&source, 0o644)?;
     bind_mount(&source, &target, true)
+}
+
+/// Puts the runtime package's build of the NFC HAL's library over the image's,
+/// where the package has one for exactly that library. An image older than
+/// `Message::NfcCard` learns that way to say that a card came. Any other image
+/// keeps its own.
+fn bind_nfc_library(root: &Path) -> Result<(), DevelopmentError> {
+    let target = root.join(NFC_LIBRARY);
+    if !root.join(ANDROID_NFC_CONTROLLER).exists() {
+        return Ok(());
+    }
+    let Some(source) = nfc_library(Path::new(NFC_LIBRARIES), &target) else {
+        return Ok(());
+    };
+    bind_mount_read_only_executable(&source, &target)
+}
+
+/// What of `libraries` replaces `image`.
+fn nfc_library(libraries: &Path, image: &Path) -> Option<PathBuf> {
+    // Most packages have none, and then nothing is read.
+    libraries.is_dir().then_some(())?;
+    let digest = hex::encode(Sha256::digest(fs::read(image).ok()?));
+    let library = libraries.join(format!("{digest}.so"));
+    library.is_file().then_some(library)
 }
 
 fn bind_adb_configuration(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentError> {
@@ -3006,6 +3041,23 @@ mod tests {
         assert!(reader.contains("\"android.hardware.nfc.any\""));
         assert!(!reader.contains("hce"));
         assert!(nfc_features(true).contains("\"android.hardware.nfc.hce\""));
+    }
+
+    #[test]
+    fn only_the_very_library_a_package_was_made_for_is_replaced() {
+        let folder = tempfile::tempdir().unwrap();
+        let (libraries, image) = (folder.path().join("nfc"), folder.path().join("image.so"));
+        fs::write(&image, "an image's library").unwrap();
+        assert_eq!(nfc_library(&libraries, &image), None);
+        fs::create_dir(&libraries).unwrap();
+        assert_eq!(nfc_library(&libraries, &image), None);
+        let digest = hex::encode(Sha256::digest("an image's library"));
+        let library = libraries.join(format!("{digest}.so"));
+        fs::write(&library, "the package's").unwrap();
+        assert_eq!(nfc_library(&libraries, &image), Some(library));
+        fs::write(&image, "a newer image's library").unwrap();
+        assert_eq!(nfc_library(&libraries, &image), None);
+        assert_eq!(nfc_library(&libraries, &folder.path().join("none")), None);
     }
 
     #[test]
