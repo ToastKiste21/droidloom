@@ -10,6 +10,7 @@ mod content_threads;
 mod controllers;
 mod cpu_floor;
 mod density;
+mod display_state;
 mod exact_placement;
 mod fence_wakeup;
 mod frame_timeline;
@@ -486,6 +487,7 @@ struct App {
     output_power: Vec<OutputPowerState>,
     idle_inhibit_manager: Option<ZwpIdleInhibitManagerV1>,
     host_display_powered: Option<bool>,
+    display_state: display_state::DisplayState,
     published_display_power: Option<bool>,
     presentation_time: presentation::Presentation,
     presentation_clock: Option<u32>,
@@ -613,7 +615,23 @@ impl App {
         let powered =
             aggregate_display_power(self.output_power.iter().map(|output| output.powered));
         self.host_display_powered = powered;
+        self.publish_display_state();
         self.publish_display_power()
+    }
+
+    fn publish_display_state(&mut self) {
+        let outputs: Vec<_> = self
+            .output_state
+            .outputs()
+            .filter_map(|output| self.output_state.info(&output))
+            .map(|info| (info.name, info.transform))
+            .collect();
+        let turn = display_state::panel_turn(
+            outputs
+                .iter()
+                .map(|(name, transform)| (name.as_deref(), *transform)),
+        );
+        self.display_state.publish(self.host_display_powered, turn);
     }
 
     fn publish_display_power(&mut self) -> Result<(), PresenterError> {
@@ -3408,6 +3426,7 @@ impl OutputHandler for App {
             control,
             powered: None,
         });
+        self.publish_display_state();
         if let Err(error) = self
             .reconfigure_bootstrap(qh)
             .and_then(|()| self.update_output_refreshes())
@@ -3422,6 +3441,7 @@ impl OutputHandler for App {
         qh: &QueueHandle<Self>,
         _output: wl_output::WlOutput,
     ) {
+        self.publish_display_state();
         if let Err(error) = self
             .reconfigure_bootstrap(qh)
             .and_then(|()| self.update_output_refreshes())
@@ -4508,6 +4528,7 @@ fn run() -> Result<(), PresenterError> {
         output_power: Vec::new(),
         idle_inhibit_manager: globals.bind(&qh, 1..=1, ()).ok(),
         host_display_powered: None,
+        display_state: display_state::DisplayState::beside(&socket_path),
         published_display_power: None,
         presentation_time,
         presentation_clock: None,
