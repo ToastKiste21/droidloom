@@ -169,6 +169,11 @@ host's driver has to refuse the commands that write its firmware or stored
 settings; the HAL's build never sends them. Android polls for tags only while
 its screen, which follows the host's, is on and unlocked.
 
+The cell has no recovery system and no bootloader message block, so Android
+cannot erase itself. It does not try either: `droidloom-framework.rc` turns off
+RescueParty, which would restart Android and then ask for a factory reset when
+a system process keeps crashing.
+
 ## Host paths
 
 - package-owned: `/usr/lib/droidloom`, `/usr/bin/droidloom-*`, and

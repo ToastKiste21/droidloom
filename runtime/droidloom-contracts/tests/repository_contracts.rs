@@ -252,6 +252,27 @@ fn host_presentation_is_ordinary_wayland_without_plugin_artifacts() {
 }
 
 #[test]
+fn android_never_asks_for_a_factory_reset() {
+    let root = repository_root();
+    let read = |path: &str| fs::read_to_string(root.join(path)).expect("read init file");
+    let rc = read("android/framework/droidloom-window-policy/droidloom-framework.rc");
+    let action = |name: &str| {
+        rc.split("\n\n")
+            .find(|block| block.lines().any(|line| line == name))
+            .unwrap_or_else(|| panic!("{name} is missing"))
+            .to_owned()
+    };
+    // RescueParty reads the first one once, and loops restarts without the second.
+    assert!(
+        action("on early-init")
+            .contains("setprop ro.config.crashrecovery.disable_factory_reset true")
+    );
+    assert!(action("on early-boot").contains("setprop persist.sys.disable_rescue true"));
+    // A read-only property takes one value; a second setprop only logs an error.
+    assert!(!read("android/nfc/droidloom-nfc.rc").contains("setprop ro.config.crashrecovery"));
+}
+
+#[test]
 fn shared_kernel_vintf_reports_the_real_kernel_policy_version() {
     let root = repository_root();
     let matrix =

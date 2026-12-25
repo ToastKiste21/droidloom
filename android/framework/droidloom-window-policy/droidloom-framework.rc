@@ -3,6 +3,16 @@
 # warnings and errors remain.
 on early-init
     loglevel 4
+    # When a system process keeps crashing, Android's RescueParty restarts
+    # Android and then asks the recovery system to erase the user's data. A cell
+    # has no recovery system, and its data is the host user's: never ask.
+    setprop ro.config.crashrecovery.disable_factory_reset true
+
+# Without that last step RescueParty would restart Android for as long as the
+# process keeps crashing, about once a minute. Leave it out entirely: the other
+# apps stay usable, and the host's recovery service restarts a cell that ends.
+on early-boot
+    setprop persist.sys.disable_rescue true
 
 on post-fs-data
     mkdir /dev/socket/droidloom-framework 0700 system system
