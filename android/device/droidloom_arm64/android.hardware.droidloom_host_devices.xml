@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<permissions>
+    <!--
+      Empty on purpose. As the cell starts, the supervisor binds a file over
+      this one that declares the features whose devices this host has: a flash
+      light, a light sensor, a step counter, an infrared transmitter.
+    -->
+</permissions>

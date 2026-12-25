@@ -275,7 +275,11 @@ its face are off, as they would read the accelerometer whenever it is lit.
 
 Infrared clients send a carrier and at most 2000 light and dark times; the
 broker writes them to the first `/dev/lirc*` of the host that can send, which
-the user must be allowed to open, and answers once the signal is over.
+the user must be allowed to open, and answers once the signal is over. The
+supervisor declares `android.hardware.consumerir` to Android only when the
+host has such a device as the cell starts. It does the same for the features
+of a flash light, a light sensor and a step counter, in one file over the
+image's empty `android.hardware.droidloom_host_devices.xml`.
 
 The camera provider also asks for the host's flash light, the LEDs Denial's
 tile drives, and sets its level, up to the LED's `max_brightness` and never as

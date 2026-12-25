@@ -919,6 +919,7 @@ pub fn enter_development_cell(spec: &CellSpec) -> Result<(), DevelopmentError> {
         bind_mount(&source, &target, true)?;
     }
     bind_adb_configuration(spec, &root)?;
+    bind_host_device_features(spec, &root)?;
     bind_product_properties(spec, &root, &identity)?;
     bind_root_servicemanager(spec, &root)?;
 
@@ -2408,6 +2409,106 @@ fn bind_development_cgroups(
     Ok(())
 }
 
+/// Whether a LIRC device of the host can send. A receiver, as many desktops
+/// have, is none.
+fn infrared_transmitter() -> bool {
+    const LIRC_GET_FEATURES: u32 = 0x8004_6900;
+    const LIRC_CAN_SEND_PULSE: u32 = 2;
+    (0..8).any(|number| {
+        let Ok(device) = File::open(format!("/dev/lirc{number}")) else {
+            return false;
+        };
+        let mut features = 0_u32;
+        // SAFETY: the request writes one u32 that outlives the call.
+        let answered = unsafe {
+            libc::ioctl(
+                device.as_raw_fd(),
+                LIRC_GET_FEATURES as _,
+                &raw mut features,
+            )
+        } == 0;
+        answered && features & LIRC_CAN_SEND_PULSE != 0
+    })
+}
+
+/// Whether an LED of the host is a flash light, as `droidloom-devices` and
+/// Denial decide it: one that can strobe, or one named for its function.
+fn flash_light(leds: &Path) -> bool {
+    let entries = fs::read_dir(leds).into_iter().flatten().flatten();
+    entries.into_iter().any(|entry| {
+        let folder = entry.path();
+        let name = entry
+            .file_name()
+            .to_string_lossy()
+            .rsplit(':')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let lights = fs::read_to_string(folder.join("max_brightness"))
+            .is_ok_and(|max| max.trim().parse::<u32>().is_ok_and(|max| max > 0));
+        lights
+            && !folder.join("multi_intensity").exists()
+            && (folder.join("flash_strobe").exists()
+                || name.starts_with("flash")
+                || name.starts_with("torch"))
+    })
+}
+
+/// Whether an IIO device of the host has one of these attributes.
+fn iio_attribute(devices: &Path, attributes: &[&str]) -> bool {
+    let entries = fs::read_dir(devices).into_iter().flatten().flatten();
+    entries.into_iter().any(|entry| {
+        attributes
+            .iter()
+            .any(|name| entry.path().join(name).is_file())
+    })
+}
+
+/// The features of the devices this host has and others lack.
+fn host_device_features(sys: &Path, infrared: bool) -> Vec<&'static str> {
+    let iio = sys.join("bus/iio/devices");
+    [
+        (
+            "android.hardware.camera.flash",
+            flash_light(&sys.join("class/leds")),
+        ),
+        (
+            "android.hardware.sensor.light",
+            iio_attribute(&iio, &["in_illuminance_input", "in_illuminance_raw"]),
+        ),
+        (
+            "android.hardware.sensor.stepcounter",
+            iio_attribute(&iio, &["in_steps_input"]),
+        ),
+        ("android.hardware.consumerir", infrared),
+    ]
+    .into_iter()
+    .filter_map(|(feature, present)| present.then_some(feature))
+    .collect()
+}
+
+/// Declares the features of this host's devices, over the empty file the
+/// image has in its place. Android starts its infrared service, and Google
+/// Play offers apps, by what is declared: a device that is not there must not
+/// be.
+fn bind_host_device_features(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentError> {
+    let target = root.join("vendor/etc/permissions/android.hardware.droidloom_host_devices.xml");
+    let features = host_device_features(Path::new("/sys"), infrared_transmitter());
+    if !target.is_file() || features.is_empty() {
+        return Ok(());
+    }
+    let mut declared = String::from("<permissions>\n");
+    for feature in features {
+        declared.push_str(&format!("    <feature name=\"{feature}\" />\n"));
+    }
+    declared.push_str("</permissions>\n");
+    let source = spec.runtime_dir.join("host-devices.xml");
+    fs::write(&source, declared)
+        .map_err(|source| io_error("write Android host device features", source))?;
+    set_mode(&source, 0o644)?;
+    bind_mount(&source, &target, true)
+}
+
 fn bind_adb_configuration(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentError> {
     let directory = spec.runtime_dir.join(crate::adb::DIRECTORY);
     let keys = directory.join(crate::adb::KEYS_FILE);
@@ -2774,6 +2875,37 @@ fn io_error(context: &str, source: io::Error) -> DevelopmentError {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn only_devices_the_host_has_become_features() {
+        let sys = tempfile::tempdir().unwrap();
+        assert!(host_device_features(sys.path(), false).is_empty());
+        let put = |path: &str, text: &str| {
+            let path = sys.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        put("class/leds/rgb:status/max_brightness", "255");
+        put("class/leds/rgb:status/multi_intensity", "0 0 0");
+        put("bus/iio/devices/iio:device0/in_accel_x_raw", "1");
+        assert!(host_device_features(sys.path(), false).is_empty());
+        put("class/leds/white:flash/max_brightness", "7\n");
+        put("class/leds/white:flash/flash_strobe", "0");
+        put("bus/iio/devices/iio:device7/in_illuminance_input", "3");
+        assert_eq!(
+            host_device_features(sys.path(), true),
+            [
+                "android.hardware.camera.flash",
+                "android.hardware.sensor.light",
+                "android.hardware.consumerir"
+            ]
+        );
+        put("bus/iio/devices/iio:device5/in_steps_input", "0");
+        assert!(
+            host_device_features(sys.path(), false)
+                .contains(&"android.hardware.sensor.stepcounter")
+        );
+    }
 
     #[test]
     fn servicemanager_runs_as_root_and_keeps_its_groups() {

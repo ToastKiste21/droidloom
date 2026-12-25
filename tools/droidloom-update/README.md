@@ -89,6 +89,9 @@ configuration:
   The XML explains why telephony, USB, NFC and biometrics are left out.
 - the SettingsProvider overlay keeps Bluetooth off on fresh data. Data created
   before that overlay needs `settings put global bluetooth_on 0` once;
+- the empty `android.hardware.droidloom_host_devices.xml` is where the
+  supervisor declares the flash light, light sensor, step counter and infrared
+  transmitter a host has;
 - the pinned base disables `android.hardware.location.network` at compile time;
   Play implies it only for apps targeting API 20 or older;
 - the compiled `services.jar` reports the detected Vulkan level and version.

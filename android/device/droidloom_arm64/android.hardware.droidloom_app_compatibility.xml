@@ -14,16 +14,18 @@
       apply: motion sensors are those the host has, cameras are those the
       host's braun offers (none without it), location comes only from network
       providers, and Bluetooth and Wi-Fi stay off (the SettingsProvider
-      overlay defaults Bluetooth off). No camera has a flash. The fingerprint
+      overlay defaults Bluetooth off). The fingerprint
       sensor is the host's fprintd reader; without one Android lists no
       sensor.
 
       Deliberately not declared, because they start stacks that need real
       hardware or conflict with the host: telephony and telecom (radio
       services), USB host/accessory (would drive the host's USB gadget), NFC,
-      UWB, face and iris biometrics and consumer IR. Nor are light and
-      proximity sensors, which no host serves: an app that needs one should
-      not be offered. Vulkan levels are detected at runtime by the framework,
+      UWB, and face and iris biometrics. Nor is a proximity sensor, which no
+      host serves: an app that needs one should not be offered. A flash light,
+      a light sensor, a step counter and an infrared transmitter are declared
+      in android.hardware.droidloom_host_devices.xml where the host has them.
+      Vulkan levels are detected at runtime by the framework,
       not declared here.
     -->
     <feature name="android.hardware.bluetooth" />
