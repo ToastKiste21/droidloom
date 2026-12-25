@@ -4,7 +4,7 @@
 //! service lists what it has and hands its readings to Android's sensor
 //! service. A session with the broker lasts while Android runs a sensor:
 //! with none, neither side does anything. Android computes gravity, linear
-//! acceleration and the rotation vectors from the three sensors itself.
+//! acceleration and the rotation vectors from the three motion sensors itself.
 //!
 //! Readings have no hardware queue behind them, so nothing is batched and a
 //! flush is complete at once. No sensor wakes the phone. The service
@@ -125,10 +125,17 @@ fn sensor_type(kind: Motion) -> SensorType {
         Motion::Accelerometer => SensorType::ACCELEROMETER,
         Motion::Gyroscope => SensorType::GYROSCOPE,
         Motion::Magnetometer => SensorType::MAGNETIC_FIELD,
+        Motion::Light => SensorType::LIGHT,
+        Motion::Steps => SensorType::STEP_COUNTER,
     }
 }
 
-/// Android's handle for a sensor: 1 to 3, whichever the host has.
+/// Whether Android hears of changes only.
+fn on_change(kind: Motion) -> bool {
+    matches!(kind, Motion::Light | Motion::Steps)
+}
+
+/// Android's handle for a sensor: 1 to 5, whichever the host has.
 fn handle(kind: Motion) -> i32 {
     kind as i32 + 1
 }
@@ -155,13 +162,23 @@ fn info(sensor: &Sensor) -> Info {
             Motion::Accelerometer => 0.2,
             Motion::Gyroscope => 0.6,
             Motion::Magnetometer => 1.0,
+            Motion::Light => 0.2,
+            Motion::Steps => 0.1,
         },
         minDelayUs: i32::try_from(sensor.min_period_us).unwrap_or(MAX_DELAY_US),
         fifoReservedEventCount: 0,
         fifoMaxEventCount: 0,
-        requiredPermission: String::new(),
-        maxDelayUs: MAX_DELAY_US,
-        flags: SensorInfo::SENSOR_FLAG_BITS_CONTINUOUS_MODE,
+        requiredPermission: if sensor.kind == Motion::Steps {
+            "android.permission.ACTIVITY_RECOGNITION".into()
+        } else {
+            String::new()
+        },
+        maxDelayUs: MAX_DELAY_US.max(i32::try_from(sensor.min_period_us).unwrap_or(0)),
+        flags: if on_change(sensor.kind) {
+            SensorInfo::SENSOR_FLAG_BITS_ON_CHANGE_MODE
+        } else {
+            SensorInfo::SENSOR_FLAG_BITS_CONTINUOUS_MODE
+        },
     }
 }
 
@@ -170,17 +187,23 @@ fn event(sample: &Sample) -> Event {
         timestamp: sample.time_ns,
         sensorHandle: handle(sample.kind),
         sensorType: sensor_type(sample.kind),
-        payload: EventPayload::Vec3(Vec3 {
-            x: sample.value[0],
-            y: sample.value[1],
-            z: sample.value[2],
-            status: match sample.accuracy {
-                0 => SensorStatus::UNRELIABLE,
-                1 => SensorStatus::ACCURACY_LOW,
-                2 => SensorStatus::ACCURACY_MEDIUM,
-                _ => SensorStatus::ACCURACY_HIGH,
-            },
-        }),
+        payload: match sample.kind {
+            Motion::Light => EventPayload::Scalar(sample.value[0]),
+            // The broker counts whole steps, far below i64's end.
+            #[allow(clippy::cast_possible_truncation)]
+            Motion::Steps => EventPayload::StepCount(sample.value[0] as i64),
+            _ => EventPayload::Vec3(Vec3 {
+                x: sample.value[0],
+                y: sample.value[1],
+                z: sample.value[2],
+                status: match sample.accuracy {
+                    0 => SensorStatus::UNRELIABLE,
+                    1 => SensorStatus::ACCURACY_LOW,
+                    2 => SensorStatus::ACCURACY_MEDIUM,
+                    _ => SensorStatus::ACCURACY_HIGH,
+                },
+            }),
+        },
     }
 }
 
@@ -201,8 +224,8 @@ struct State {
     /// What the broker has, once it said so.
     sensors: Vec<Sensor>,
     /// Requested periods, µs.
-    periods: [u32; 3],
-    active: [bool; 3],
+    periods: [u32; Motion::COUNT],
+    active: [bool; Motion::COUNT],
     /// The session's socket, while one is up.
     link: Option<Arc<SeqPacket>>,
     /// A session's thread runs.
@@ -215,7 +238,7 @@ impl State {
     }
 
     /// The rates Android wants now.
-    fn rates(&self) -> [u32; 3] {
+    fn rates(&self) -> [u32; Motion::COUNT] {
         Motion::ALL.map(|kind| {
             let index = kind.index();
             if self.active[index] {
@@ -368,7 +391,7 @@ impl ISensors::ISensors for Sensors {
         };
         let mut state = lock(&self.state);
         // A new sensor service starts with every sensor off.
-        state.active = [false; 3];
+        state.active = [false; Motion::COUNT];
         tell(&self.state, &mut state);
         state.events = Some(events);
         Ok(())

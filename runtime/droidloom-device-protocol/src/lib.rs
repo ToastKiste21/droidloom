@@ -227,14 +227,23 @@ pub enum Motion {
     Gyroscope,
     /// µT, the phone's own field taken off as far as the host knows it.
     Magnetometer,
+    /// Lux, in the first value. Sent when it changes.
+    Light,
+    /// Steps counted since the host began, in the first value. Sent when it
+    /// changes.
+    Steps,
 }
 
 impl Motion {
-    /// Every motion sensor, in the order [`Message::SensorsRates`] has them.
-    pub const ALL: [Motion; 3] = [
+    /// How many kinds there are.
+    pub const COUNT: usize = 5;
+    /// Every sensor, in the order [`Message::SensorsRates`] has them.
+    pub const ALL: [Motion; Motion::COUNT] = [
         Motion::Accelerometer,
         Motion::Gyroscope,
         Motion::Magnetometer,
+        Motion::Light,
+        Motion::Steps,
     ];
 
     /// Its place in [`Motion::ALL`].
@@ -265,7 +274,7 @@ pub struct Sample {
     pub kind: Motion,
     /// When it was read, `CLOCK_BOOTTIME` in ns, which the cell shares.
     pub time_ns: i64,
-    /// Along x, y and z, in its unit.
+    /// Along x, y and z, in its unit; a sensor of one value has it first.
     pub value: [f32; 3],
     /// 0 unreliable, 1 low, 2 medium, 3 high.
     pub accuracy: u8,
@@ -468,7 +477,7 @@ pub enum Message {
     SensorsList(Vec<Sensor>),
     /// Time between two readings in µs for each of [`Motion::ALL`], 0 for a
     /// sensor that is off. All zero ends the session.
-    SensorsRates([u32; 3]),
+    SensorsRates([u32; Motion::COUNT]),
     /// Readings, in the order they were taken.
     SensorsSamples(Vec<Sample>),
 }
@@ -1084,7 +1093,13 @@ impl Message {
                         .collect::<Result<_, Invalid>>()?,
                 )
             }
-            SENSORS_RATES => Message::SensorsRates([reader.u32()?, reader.u32()?, reader.u32()?]),
+            SENSORS_RATES => {
+                let mut periods = [0; Motion::COUNT];
+                for period in &mut periods {
+                    *period = reader.u32()?;
+                }
+                Message::SensorsRates(periods)
+            }
             SENSORS_SAMPLES => {
                 let count = reader.count(MAX_SENSORS)?;
                 Message::SensorsSamples(
@@ -1225,7 +1240,7 @@ mod tests {
                 resolution: 0.000_152_716,
                 min_period_us: 10_000,
             }]),
-            Message::SensorsRates([10_000, 0, 50_000]),
+            Message::SensorsRates([10_000, 0, 50_000, 200_000, 1]),
             Message::SensorsSamples(vec![
                 Sample {
                     kind: Motion::Accelerometer,

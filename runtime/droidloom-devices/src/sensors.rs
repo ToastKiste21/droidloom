@@ -5,7 +5,8 @@
 //! need no rights and no buffer, so the host's own sensor service keeps
 //! reading the same sensors beside this. The magnetic field comes from
 //! steinerd on the system bus, which takes the phone's own field off it, and
-//! only from a steinerd that offers it.
+//! only from a steinerd that offers it. So do the light and the step count,
+//! which steinerd reads for the desktop too; Android gets them on change.
 //!
 //! Android's screen here is the window and never turns, so its axes are not
 //! the phone's but the picture's: a phone held sideways shows an upright
@@ -16,7 +17,9 @@
 //! gyroscope turns with the axes.
 //!
 //! Nothing is read while no sensor is wanted or the panel is dark, as a
-//! phone that sleeps delivers no readings of sensors that do not wake it.
+//! phone that sleeps delivers no readings of sensors that do not wake it. The
+//! step count alone stays claimed: the chip counts on by itself, and Android
+//! hears of new steps only.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -25,8 +28,8 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -41,13 +44,19 @@ const DISPLAY_STATE: &str = "display.state";
 const STEINERD: &str = "org.steinerd";
 const STEINERD_PATH: &str = "/org/steinerd";
 const STEINERD_INTERFACE: &str = "org.steinerd.Sensors1";
-/// The claim that has steinerd read the magnetometer.
-const COMPASS: &str = "compass";
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Fastest reading of an IIO sensor, µs: each costs three transfers.
 const FASTEST_US: u32 = 10_000;
-/// steinerd reads the magnetometer 20 times a second.
+/// steinerd reads the magnetometer 20 times a second,
 const FIELD_US: u32 = 50_000;
+/// the light sensor five times,
+const LIGHT_US: u32 = 200_000;
+/// and the step counter every other second.
+const STEPS_US: u32 = 2_000_000;
+/// Android wants a largest reading. Outdoors on a bright day.
+const LIGHT_MAX: f32 = 100_000.0;
+/// A step count is exact in an `f32` up to here.
+const STEPS_MAX: f32 = 16_777_216.0;
 /// Slowest reading, µs: a slower request runs at this.
 const SLOWEST_US: u32 = 1_000_000;
 /// Readings due this close together, ns, are taken together.
@@ -304,6 +313,7 @@ fn turned(v: [f32; 3], angle: f32) -> [f32; 3] {
 /// One IIO sensor Android can run.
 struct Stream {
     kind: Motion,
+    prefix: &'static str,
     device: Option<Iio>,
     /// Zero while off.
     period: i64,
@@ -314,9 +324,10 @@ struct Stream {
 }
 
 impl Stream {
-    fn new(kind: Motion, prefix: &str) -> Self {
+    fn new(kind: Motion, prefix: &'static str) -> Self {
         Self {
             kind,
+            prefix,
             device: Iio::find(Path::new(IIO), prefix),
             period: 0,
             next: 0,
@@ -362,12 +373,22 @@ impl Stream {
         let value = match read {
             Ok(value) => value,
             Err(error) => {
-                if !self.failed {
+                let again = self.failed;
+                if !again {
                     eprintln!("droidloom-devices: no {:?} reading: {error}", self.kind);
                 }
                 self.failed = true;
                 self.next = end + RETRY_NS;
                 self.last = None;
+                // The device under these files is gone, as when its driver
+                // was loaded anew: it is back under others. Looked for at the
+                // second try, when udev has set its range, which is read once.
+                if again
+                    && error.raw_os_error() == Some(libc::ENODEV)
+                    && let Some(device) = Iio::find(Path::new(IIO), self.prefix)
+                {
+                    self.device = Some(device);
+                }
                 return None;
             }
         };
@@ -393,36 +414,106 @@ impl Stream {
     }
 }
 
-/// What steinerd says about the magnetic field.
+/// Which of steinerd's readings Android runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Offer {
+    kind: Motion,
+    /// The property that says steinerd has it.
+    has: &'static str,
+    /// The claim that has steinerd read it.
+    claim: &'static str,
+    /// The property the reading comes in.
+    property: &'static str,
+}
+
+const FIELD: Offer = Offer {
+    kind: Motion::Magnetometer,
+    has: "HasMagneticField",
+    claim: "compass",
+    property: "MagneticField",
+};
+const LIGHT: Offer = Offer {
+    kind: Motion::Light,
+    has: "HasLight",
+    claim: "light",
+    property: "Light",
+};
+const STEPS: Offer = Offer {
+    kind: Motion::Steps,
+    has: "HasSteps",
+    claim: "steps",
+    property: "Steps",
+};
+
+/// What steinerd says about one of them.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Field {
-    /// µT along the device's axes.
+struct Reading {
+    /// The magnetic field in µT along the device's axes; lux or steps first.
     value: Option<[f32; 3]>,
     accuracy: u8,
 }
 
+/// The steps Android has heard of. steinerd counts from zero each time it
+/// starts; Android takes a count that went back for a restart of the phone.
+#[derive(Debug, Default)]
+struct StepTotal {
+    last: u64,
+    total: u64,
+}
+
+static STEP_TOTAL: Mutex<StepTotal> = Mutex::new(StepTotal { last: 0, total: 0 });
+
+impl StepTotal {
+    /// The total once steinerd says `count`.
+    fn add(&mut self, count: u64) -> u64 {
+        self.total += count.checked_sub(self.last).unwrap_or(count);
+        self.last = count;
+        self.total
+    }
+}
+
+// µT and lux of a phone's sensors and the steps of its uptime: f32 has room.
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn reading_of(kind: Motion, value: &Value<'_>) -> Option<[f32; 3]> {
+    match kind {
+        Motion::Light => {
+            let lux = f64::try_from(value).ok()?;
+            // Below zero is steinerd's word for no reading.
+            (lux >= 0.0).then_some([(lux as f32).min(LIGHT_MAX), 0.0, 0.0])
+        }
+        Motion::Steps => {
+            let count = u64::try_from(value).ok()?;
+            let mut total = STEP_TOTAL.lock().unwrap_or_else(PoisonError::into_inner);
+            Some([(total.add(count) as f32).min(STEPS_MAX), 0.0, 0.0])
+        }
+        _ => {
+            let (x, y, z) = <(f64, f64, f64)>::try_from(value.try_clone().ok()?).ok()?;
+            let field = [x as f32, y as f32, z as f32];
+            // steinerd's word for no reading: before the first, or put to rest.
+            (field != [0.0; 3]).then_some(field)
+        }
+    }
+}
+
 /// Takes a change in; true when it brought a reading.
-fn apply(field: &mut Field, changed: &HashMap<&str, Value<'_>>) -> bool {
+fn apply(offer: Offer, reading: &mut Reading, changed: &HashMap<&str, Value<'_>>) -> bool {
     if let Some(accuracy) = changed
         .get("HeadingAccuracy")
         .and_then(|value| u8::try_from(value).ok())
     {
-        field.accuracy = accuracy.min(3);
+        reading.accuracy = accuracy.min(3);
     }
-    let Some((x, y, z)) = changed
-        .get("MagneticField")
-        .and_then(|value| <(f64, f64, f64)>::try_from(value.try_clone().ok()?).ok())
+    let Some(value) = changed
+        .get(offer.property)
+        .and_then(|value| reading_of(offer.kind, value))
     else {
         return false;
     };
-    // µT of a phone's magnetometer: a few thousand at most.
-    #[allow(clippy::cast_possible_truncation)]
-    let value = [x as f32, y as f32, z as f32];
-    // steinerd's word for no reading: before the first, or put to rest.
-    if value == [0.0; 3] {
+    // Only the field moves without cease.
+    if offer.kind != Motion::Magnetometer && reading.value == Some(value) {
         return false;
     }
-    field.value = Some(value);
+    reading.value = Some(value);
     true
 }
 
@@ -432,10 +523,30 @@ enum Event {
     Cancel,
 }
 
-/// Holds steinerd's compass until `cancel`, giving `report` each reading.
+/// Claims `offer` from steinerd and reports what it says at once: a light or
+/// a count that stays the same changes no property.
+async fn claim(
+    offer: Offer,
+    sensors: &zbus::Proxy<'_>,
+    properties: &zbus::fdo::PropertiesProxy<'_>,
+    reading: &mut Reading,
+    report: &dyn Fn(&Reading) -> bool,
+) -> zbus::Result<bool> {
+    sensors.call_method("Claim", &(offer.claim,)).await?;
+    if offer.kind == Motion::Magnetometer {
+        return Ok(true);
+    }
+    let interface = zbus::names::InterfaceName::from_static_str_unchecked(STEINERD_INTERFACE);
+    let now = properties.get(interface, offer.property).await?;
+    let now = HashMap::from([(offer.property, Value::from(now))]);
+    Ok(!apply(offer, reading, &now) || report(reading))
+}
+
+/// Holds steinerd's claim until `cancel`, giving `report` each reading.
 async fn hold(
+    offer: Offer,
     cancel: &async_channel::Receiver<()>,
-    report: &dyn Fn(&Field) -> bool,
+    report: &dyn Fn(&Reading) -> bool,
 ) -> zbus::Result<()> {
     let connection = zbus::connection::Builder::system()?
         .method_timeout(CALL_TIMEOUT)
@@ -446,9 +557,9 @@ async fn hold(
     let properties = zbus::fdo::PropertiesProxy::new(&connection, STEINERD, STEINERD_PATH).await?;
     let mut changes = properties.receive_properties_changed().await?;
     let mut owners = sensors.receive_owner_changed().await?;
-    sensors.call_method("Claim", &(COMPASS,)).await?;
-    let mut field = Field::default();
-    loop {
+    let mut reading = Reading::default();
+    let mut listening = claim(offer, &sensors, &properties, &mut reading, report).await?;
+    while listening {
         let event = future::race(
             future::race(async { Event::Changed(changes.next().await) }, async {
                 Event::Owner(owners.next().await)
@@ -463,15 +574,14 @@ async fn hold(
             Event::Changed(Some(signal)) => {
                 let Ok(args) = signal.args() else { continue };
                 if args.interface_name.as_str() == STEINERD_INTERFACE
-                    && apply(&mut field, args.changed_properties())
-                    && !report(&field)
+                    && apply(offer, &mut reading, args.changed_properties())
                 {
-                    break;
+                    listening = report(&reading);
                 }
             }
             // steinerd came back without the claim: take it again.
             Event::Owner(Some(Some(_))) => {
-                sensors.call_method("Claim", &(COMPASS,)).await?;
+                listening = claim(offer, &sensors, &properties, &mut reading, report).await?;
             }
             Event::Owner(Some(None)) => {}
             Event::Changed(None) | Event::Owner(None) => {
@@ -483,41 +593,49 @@ async fn hold(
     // Leaving the bus ends the claim too; Release says so at once. The
     // connection goes with its last user: closed before them, their match
     // rules' removal would hang on it and keep its socket open.
-    let _ = sensors.call_method("Release", &(COMPASS,)).await;
+    let _ = sensors.call_method("Release", &(offer.claim,)).await;
     Ok(())
 }
 
-/// steinerd's compass, held while this lives.
-struct FieldHold {
+/// One of steinerd's sensors, held while this lives.
+struct Hold {
     cancel: async_channel::Sender<()>,
     thread: Option<JoinHandle<()>>,
 }
 
-impl FieldHold {
-    fn start(socket: &Arc<SeqPacket>, angle: &Arc<AtomicU32>) -> io::Result<Self> {
+impl Hold {
+    fn start(offer: Offer, socket: &Arc<SeqPacket>, angle: &Arc<AtomicU32>) -> io::Result<Self> {
         let (cancel, cancelled) = async_channel::bounded(1);
         let (socket, angle) = (Arc::clone(socket), Arc::clone(angle));
         let thread = std::thread::Builder::new()
-            .name("magnetic-field".into())
+            .name(offer.claim.into())
             .spawn(move || {
-                let report = |field: &Field| {
-                    let Some(value) = field.value else {
+                let report = |reading: &Reading| {
+                    let Some(value) = reading.value else {
                         return true;
                     };
-                    let angle = f32::from_bits(angle.load(Ordering::Relaxed));
+                    let (value, accuracy) = if offer.kind == Motion::Magnetometer {
+                        let angle = f32::from_bits(angle.load(Ordering::Relaxed));
+                        (turned(value, angle), reading.accuracy)
+                    } else {
+                        (value, 3)
+                    };
                     send(
                         &socket,
                         &Message::SensorsSamples(vec![Sample {
-                            kind: Motion::Magnetometer,
+                            kind: offer.kind,
                             time_ns: now_ns(),
-                            value: turned(value, angle),
-                            accuracy: field.accuracy,
+                            value,
+                            accuracy,
                         }]),
                     )
                     .is_ok()
                 };
-                while let Err(error) = future::block_on(hold(&cancelled, &report)) {
-                    eprintln!("droidloom-devices: no magnetic field from steinerd: {error}");
+                while let Err(error) = future::block_on(hold(offer, &cancelled, &report)) {
+                    eprintln!(
+                        "droidloom-devices: no {} from steinerd: {error}",
+                        offer.property
+                    );
                     let cancelled = future::block_on(future::or(
                         async {
                             let _ = cancelled.recv().await;
@@ -540,7 +658,7 @@ impl FieldHold {
     }
 }
 
-impl Drop for FieldHold {
+impl Drop for Hold {
     fn drop(&mut self) {
         let _ = self.cancel.try_send(());
         if let Some(thread) = self.thread.take() {
@@ -549,26 +667,116 @@ impl Drop for FieldHold {
     }
 }
 
-/// Whether steinerd offers the magnetic field.
-fn steinerd_has_field() -> bool {
-    let has = || -> zbus::Result<bool> {
+/// A sensor of steinerd's that Android may want, and its hold while it does.
+struct Remote {
+    offer: Offer,
+    /// It runs with the panel dark too.
+    dark: bool,
+    wanted: bool,
+    hold: Option<Hold>,
+}
+
+impl Remote {
+    fn new(offer: Offer, dark: bool) -> Self {
+        Self {
+            offer,
+            dark,
+            wanted: false,
+            hold: None,
+        }
+    }
+
+    fn sync(
+        &mut self,
+        lit: bool,
+        socket: &Arc<SeqPacket>,
+        angle: &Arc<AtomicU32>,
+    ) -> io::Result<()> {
+        if !self.wanted || !(lit || self.dark) {
+            self.hold = None;
+        } else if self.hold.is_none() {
+            self.hold = Some(Hold::start(self.offer, socket, angle)?);
+        }
+        Ok(())
+    }
+}
+
+/// Which of these steinerd has.
+fn steinerd_offers(offers: &[Offer]) -> Vec<Offer> {
+    let has = || -> zbus::Result<HashMap<String, OwnedValue>> {
         let connection = zbus::blocking::connection::Builder::system()?
             .method_timeout(CALL_TIMEOUT)
             .build()?;
-        let value: OwnedValue = connection
+        connection
             .call_method(
                 Some(STEINERD),
                 STEINERD_PATH,
                 Some("org.freedesktop.DBus.Properties"),
-                "Get",
-                &(STEINERD_INTERFACE, "HasMagneticField"),
+                "GetAll",
+                &(STEINERD_INTERFACE,),
             )?
             .body()
-            .deserialize()?;
-        bool::try_from(value).map_err(zbus::Error::from)
+            .deserialize()
     };
-    // A host without steinerd, or with an older one: no magnetometer.
-    has().unwrap_or(false)
+    // A host without steinerd, or with one that knows less: none of them.
+    let properties = has().unwrap_or_default();
+    offers
+        .iter()
+        .copied()
+        .filter(|offer| {
+            properties
+                .get(offer.has)
+                .and_then(|value| bool::try_from(value).ok())
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+/// The name of the first IIO device with one of these attributes.
+fn iio_name(root: &Path, attributes: &[&str]) -> Option<String> {
+    let mut folders: Vec<PathBuf> = fs::read_dir(root)
+        .ok()?
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .collect();
+    folders.sort();
+    folders
+        .iter()
+        .find(|folder| attributes.iter().any(|name| folder.join(name).is_file()))
+        .and_then(|folder| read(&folder.join("name")))
+}
+
+/// A sensor steinerd offers, as Android lists it.
+fn offered(offer: Offer) -> Option<Sensor> {
+    let root = Path::new(IIO);
+    match offer.kind {
+        Motion::Magnetometer => {
+            // steinerd reads the field from the same IIO device, which counts
+            // gauss; Android counts µT.
+            let own = Iio::find(root, "magn")?.sensor(offer.kind);
+            Some(Sensor {
+                max_range: own.max_range * 100.0,
+                resolution: own.resolution * 100.0,
+                min_period_us: FIELD_US,
+                ..own
+            })
+        }
+        Motion::Light => Some(Sensor {
+            kind: offer.kind,
+            name: iio_name(root, &["in_illuminance_input", "in_illuminance_raw"])
+                .unwrap_or_else(|| "Host light sensor".into()),
+            max_range: LIGHT_MAX,
+            resolution: 0.1,
+            min_period_us: LIGHT_US,
+        }),
+        Motion::Steps => Some(Sensor {
+            kind: offer.kind,
+            name: "Host step counter".into(),
+            max_range: STEPS_MAX,
+            resolution: 1.0,
+            min_period_us: STEPS_US,
+        }),
+        Motion::Accelerometer | Motion::Gyroscope => None,
+    }
 }
 
 fn list(streams: &[Stream]) -> Vec<Sensor> {
@@ -576,17 +784,8 @@ fn list(streams: &[Stream]) -> Vec<Sensor> {
         .iter()
         .filter_map(|stream| Some(stream.device.as_ref()?.sensor(stream.kind)))
         .collect();
-    // steinerd reads the field from the same IIO device.
-    if let Some(device) = Iio::find(Path::new(IIO), "magn").filter(|_| steinerd_has_field()) {
-        // IIO counts gauss, Android µT.
-        let own = device.sensor(Motion::Magnetometer);
-        sensors.push(Sensor {
-            max_range: own.max_range * 100.0,
-            resolution: own.resolution * 100.0,
-            min_period_us: FIELD_US,
-            ..own
-        });
-    }
+    let offers = steinerd_offers(&[FIELD, LIGHT, STEPS]);
+    sensors.extend(offers.into_iter().filter_map(offered));
     sensors
 }
 
@@ -649,15 +848,14 @@ pub fn serve(socket: &Arc<SeqPacket>) -> io::Result<()> {
     let mut display = state.read();
     let mut axes = Axes::at_rest(display.turn);
     let angle = Arc::new(AtomicU32::new(display.turn.to_bits()));
-    let mut want_field = false;
-    let mut field: Option<FieldHold> = None;
+    let mut remotes = [
+        Remote::new(FIELD, false),
+        Remote::new(LIGHT, false),
+        Remote::new(STEPS, true),
+    ];
     loop {
-        if want_field && display.lit {
-            if field.is_none() {
-                field = Some(FieldHold::start(socket, &angle)?);
-            }
-        } else {
-            field = None;
+        for remote in &mut remotes {
+            remote.sync(display.lit, socket, &angle)?;
         }
         let next = streams
             .iter()
@@ -687,12 +885,16 @@ pub fn serve(socket: &Arc<SeqPacket>) -> io::Result<()> {
             };
             match Message::decode(record.bytes).map_err(io::Error::other)? {
                 Message::SensorsQuery => send(socket, &Message::SensorsList(list(&streams)))?,
-                Message::SensorsRates([0, 0, 0]) => return Ok(()),
+                Message::SensorsRates(periods) if periods.iter().all(|period| *period == 0) => {
+                    return Ok(());
+                }
                 Message::SensorsRates(periods) => {
                     for stream in &mut streams {
                         stream.set(periods[stream.kind.index()], time);
                     }
-                    want_field = periods[Motion::Magnetometer.index()] != 0;
+                    for remote in &mut remotes {
+                        remote.wanted = periods[remote.offer.kind.index()] != 0;
+                    }
                 }
                 _ => return Err(io::Error::other("record for another endpoint")),
             }
@@ -897,17 +1099,60 @@ mod tests {
 
     #[test]
     fn steinerds_field_becomes_a_reading() {
-        let mut field = Field::default();
+        let mut field = Reading::default();
         let accuracy = HashMap::from([("HeadingAccuracy", Value::from(2u8))]);
-        assert!(!apply(&mut field, &accuracy));
+        assert!(!apply(FIELD, &mut field, &accuracy));
         let reading = HashMap::from([("MagneticField", Value::from((18.0, -1.5, -46.6)))]);
-        assert!(apply(&mut field, &reading));
+        assert!(apply(FIELD, &mut field, &reading));
         assert_eq!(
             field,
-            Field {
+            Reading {
                 value: Some([18.0, -1.5, -46.6]),
                 accuracy: 2,
             }
         );
+        // A still phone: the same field is a new reading.
+        assert!(apply(FIELD, &mut field, &reading));
+        let rest = HashMap::from([("MagneticField", Value::from((0.0, 0.0, 0.0)))]);
+        assert!(!apply(FIELD, &mut field, &rest));
+    }
+
+    #[test]
+    fn light_and_steps_are_told_on_change() {
+        let mut light = Reading::default();
+        for (lux, told) in [(-1.0, false), (0.0, true), (12.5, true), (12.5, false)] {
+            let changed = HashMap::from([("Light", Value::from(lux))]);
+            assert_eq!(apply(LIGHT, &mut light, &changed), told, "{lux}");
+        }
+        assert_eq!(light.value, Some([12.5, 0.0, 0.0]));
+        let mut steps = Reading::default();
+        for (count, told) in [(0u64, true), (0, false), (7, true)] {
+            let changed = HashMap::from([("Steps", Value::from(count))]);
+            assert_eq!(apply(STEPS, &mut steps, &changed), told, "{count}");
+        }
+        assert_eq!(steps.value, Some([7.0, 0.0, 0.0]));
+        // Another sensor's change is none of theirs.
+        let other = HashMap::from([("Light", Value::from(3.0))]);
+        assert!(!apply(STEPS, &mut steps, &other));
+    }
+
+    #[test]
+    fn steps_never_go_back() {
+        let mut total = StepTotal::default();
+        // steinerd starts again after 30 and counts 5 more.
+        let heard = [12, 30, 30, 0, 5].map(|count| total.add(count));
+        assert_eq!(heard, [12, 30, 30, 30, 35]);
+    }
+
+    #[test]
+    fn the_light_sensor_has_the_chips_name() {
+        let root = device(
+            "light",
+            &[("name", "tsl2522\n"), ("in_illuminance_input", "3.2\n")],
+        );
+        let wanted = ["in_illuminance_input", "in_illuminance_raw"];
+        assert_eq!(iio_name(&root, &wanted).as_deref(), Some("tsl2522"));
+        assert_eq!(iio_name(&root, &["in_steps_input"]), None);
+        fs::remove_dir_all(root).unwrap();
     }
 }

@@ -266,7 +266,9 @@ writes whether the built-in panel is lit and its output's transform to
 broker reads nothing while the panel is dark, and spreads a turn over 200 ms
 that the gyroscope reports too. There is no batching, no wake-up sensor and no
 direct channel; Android derives gravity, linear acceleration and the rotation
-vectors itself. Its own rotation of the display and turning the screen off on
+vectors itself. Light and steps come from steinerd (`HasLight`, `HasSteps`)
+and reach Android when they change; the steps go on being counted while the
+panel is dark, as the chip does that by itself. Its own rotation of the display and turning the screen off on
 its face are off, as they would read the accelerometer whenever it is lit.
 
 GNSS clients start and stop location. While started, the broker holds
