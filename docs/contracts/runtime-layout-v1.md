@@ -207,19 +207,21 @@ disabled. These projections may contain executable compatibility helpers, but
 they are not Android-writable storage and cannot target `/system`, `/vendor`,
 `/data`, or another Android namespace.
 
-## Private haptics, camera, fingerprint, location and sensor endpoints (DLDEV001)
+## Private haptics, camera, fingerprint, location, sensor and infrared endpoints (DLDEV001)
 
 The user `droidloom-devices.socket` unit owns `%t/droidloom/haptics.sock`,
 `%t/droidloom/camera.sock`, `%t/droidloom/fingerprint.sock`,
-`%t/droidloom/location.sock` and `%t/droidloom/sensors.sock` under the same
+`%t/droidloom/location.sock`, `%t/droidloom/sensors.sock` and
+`%t/droidloom/infrared.sock` under the same
 mode-0700 runtime directory. The supervisor may bind only those inodes at
 `/dev/socket/droidloom/haptics`, `/dev/socket/droidloom/camera`,
-`/dev/socket/droidloom/fingerprint`, `/dev/socket/droidloom/location` and
-`/dev/socket/droidloom/sensors`. One broker, `droidloom-devices`, runs as
-the host user and serves all five; it authenticates the kernel-mapped UID of
+`/dev/socket/droidloom/fingerprint`, `/dev/socket/droidloom/location`,
+`/dev/socket/droidloom/sensors` and `/dev/socket/droidloom/infrared`. One
+broker, `droidloom-devices`, runs as the host user and serves all six; it
+authenticates the kernel-mapped UID of
 the vibrator HAL (system, 1000), the camera provider (cameraserver, 1047),
-the authentication service (root, 0), the GNSS HAL (gps, 1021) and the
-sensors HAL (system, 1000) on each.
+the authentication service (root, 0), the GNSS HAL (gps, 1021), the sensors
+HAL (system, 1000) and the consumer IR HAL (system, 1000) on each.
 
 Records carry `DLDEV001`, a kind and bounded fields. Haptics clients send
 patterns of at most 64 steps and 30 seconds, which the broker plays through
@@ -270,6 +272,10 @@ vectors itself. Light and steps come from steinerd (`HasLight`, `HasSteps`)
 and reach Android when they change; the steps go on being counted while the
 panel is dark, as the chip does that by itself. Its own rotation of the display and turning the screen off on
 its face are off, as they would read the accelerometer whenever it is lit.
+
+Infrared clients send a carrier and at most 2000 light and dark times; the
+broker writes them to the first `/dev/lirc*` of the host that can send, which
+the user must be allowed to open, and answers once the signal is over.
 
 The camera provider also asks for the host's flash light, the LEDs Denial's
 tile drives, and sets its level, up to the LED's `max_brightness` and never as

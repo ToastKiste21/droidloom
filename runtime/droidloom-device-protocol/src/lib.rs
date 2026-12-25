@@ -1,5 +1,5 @@
-//! Records between Android's haptics, camera, fingerprint, GNSS and sensor services
-//! and the host user's device broker, one per `SOCK_SEQPACKET` packet,
+//! Records between Android's haptics, camera, fingerprint, GNSS, sensor and
+//! infrared services and the host user's device broker, one per `SOCK_SEQPACKET` packet,
 //! little-endian.
 //!
 //! Every record starts with [`MAGIC`] and a 32-bit kind. Haptics are fire and
@@ -16,6 +16,8 @@
 //! [`Message::SensorsRates`] says which sensors run and how fast, as a whole
 //! each time; the broker sends [`Message::SensorsSamples`] until the rates are
 //! all zero or the connection ends.
+//!
+//! Each infrared signal gets one reply, once it is over.
 //!
 //! The camera provider asks for the host's flash light with
 //! [`Message::TorchQuery`] and sets it with [`Message::TorchSet`], each with one
@@ -56,6 +58,8 @@ pub const MAX_SECRET: usize = 1024;
 pub const MAX_SATELLITES: usize = 128;
 /// Most sensors one list, and most readings one record carries.
 pub const MAX_SENSORS: usize = 16;
+/// Most light and dark times in one infrared signal.
+pub const MAX_TIMES: usize = 2000;
 /// Largest record either side sends.
 pub const MAX_RECORD: usize = 8192;
 
@@ -101,6 +105,8 @@ const SENSORS_QUERY: u32 = 112;
 const SENSORS_LIST: u32 = 113;
 const SENSORS_RATES: u32 = 114;
 const SENSORS_SAMPLES: u32 = 115;
+const INFRARED_SEND: u32 = 128;
+const INFRARED_SENT: u32 = 129;
 
 /// One step of a haptic pattern: `intensity` from 0 to 1 for `ms`; 0 is a pause.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -508,6 +514,18 @@ pub enum Message {
     SensorsRates([u32; Motion::COUNT]),
     /// Readings, in the order they were taken.
     SensorsSamples(Vec<Sample>),
+    /// Send this infrared signal.
+    InfraredSend {
+        /// Hz.
+        carrier: u32,
+        /// Microseconds, in turn with and without light; light first.
+        pattern: Vec<u32>,
+    },
+    /// The signal is over.
+    InfraredSent {
+        /// The host sent it.
+        sent: bool,
+    },
 }
 
 /// A record that does not decode.
@@ -993,6 +1011,23 @@ impl Message {
                 }
                 writer
             }
+            Message::InfraredSend { carrier, pattern } => {
+                let mut writer = Writer::new(INFRARED_SEND);
+                writer.u32(*carrier);
+                let pattern = &pattern[..pattern.len().min(MAX_TIMES)];
+                // MAX_TIMES fits a u32.
+                #[allow(clippy::cast_possible_truncation)]
+                writer.u32(pattern.len() as u32);
+                for time in pattern {
+                    writer.u32(*time);
+                }
+                writer
+            }
+            Message::InfraredSent { sent } => {
+                let mut writer = Writer::new(INFRARED_SENT);
+                writer.u8(u8::from(*sent));
+                writer
+            }
         };
         writer.0
     }
@@ -1176,6 +1211,20 @@ impl Message {
                         .collect::<Result<_, Invalid>>()?,
                 )
             }
+            INFRARED_SEND => {
+                let carrier = reader.u32()?;
+                let count = reader.count(MAX_TIMES)?;
+                let pattern = (0..count)
+                    .map(|_| reader.u32())
+                    .collect::<Result<Vec<_>, _>>()?;
+                if pattern.is_empty() || pattern.contains(&0) {
+                    return Err(Invalid("signal out of bounds"));
+                }
+                Message::InfraredSend { carrier, pattern }
+            }
+            INFRARED_SENT => Message::InfraredSent {
+                sent: reader.u8()? != 0,
+            },
             _ => return Err(Invalid("unknown kind")),
         };
         reader.end()?;
@@ -1315,6 +1364,11 @@ mod tests {
                     accuracy: 1,
                 },
             ]),
+            Message::InfraredSend {
+                carrier: 38_000,
+                pattern: vec![9000, 4500, 560],
+            },
+            Message::InfraredSent { sent: true },
         ]
         .into_iter()
         .chain(SCANS.map(Message::FingerprintScan))

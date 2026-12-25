@@ -1,6 +1,6 @@
 [package]
 name = "droidloom-devices"
-description = "Host user's broker for Android's haptics, cameras, fingerprints, location, brightness and motion sensors"
+description = "Host user's broker for Android's haptics, cameras, fingerprints, location, brightness, sensors and infrared"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -317,12 +317,14 @@ fn android_vendor_build_uses_the_safe_rust_composer_core() {
     // and its native input receiver. The haptics, camera and authentication
     // HALs add the device protocol, their libraries and their services; the
     // GNSS HAL its service; the sensors HAL its library and its service;
+    // the consumer IR HAL its service;
     // Wi-Fi adds the supplicant; V4L2 media adds the Codec2 hardware service.
-    assert_eq!(android_bp.matches("vendor: true").count(), 29);
+    assert_eq!(android_bp.matches("vendor: true").count(), 30);
     assert!(android_bp.contains("name: \"android.hardware.media.c2-service.droidloom\""));
     assert!(android_bp.contains("name: \"android.hardware.gnss-service.droidloom\""));
     assert!(android_bp.contains("\"android.hardware.gnss-V7-rust\""));
     assert!(android_bp.contains("name: \"android.hardware.sensors-service.droidloom\""));
+    assert!(android_bp.contains("name: \"android.hardware.ir-service.droidloom\""));
     assert!(android_bp.contains("\"android.hardware.sensors-V3-rust\""));
     assert!(android_bp.contains("name: \"android.hardware.wifi.supplicant-service.droidloom\""));
     assert!(android_bp.contains("name: \"droidloom-wificond\""));

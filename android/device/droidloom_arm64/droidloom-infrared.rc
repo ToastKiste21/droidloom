@@ -1,0 +1,8 @@
+# Infrared signals reach the host user's device broker through the socket the
+# supervisor binds into the cell.
+service vendor.ir-droidloom /vendor/bin/hw/android.hardware.ir-service.droidloom
+    class hal
+    user system
+    group system
+    interface aidl android.hardware.ir.IConsumerIr/default
+    stdio_to_kmsg

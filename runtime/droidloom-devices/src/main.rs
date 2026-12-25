@@ -16,11 +16,13 @@
 //! credential ([`credential`]). Android's GNSS service gets dmail's
 //! positions on a fifth ([`location`]). Droidloom's SystemUI sets the
 //! host's backlight on a sixth ([`brightness`]). Android's sensor service
-//! reads the host's motion sensors on a seventh ([`sensors`]).
+//! reads the host's motion sensors on a seventh ([`sensors`]), and its
+//! consumer IR service sends its signals on an eighth ([`infrared`]).
 
 mod brightness;
 mod credential;
 mod fingerprint;
+mod infrared;
 mod location;
 mod sensors;
 mod torch;
@@ -83,6 +85,9 @@ struct Arguments {
     /// Motion sensor socket, when not started by its socket unit.
     #[arg(long)]
     sensors_socket: Option<PathBuf>,
+    /// Infrared socket, when not started by its socket unit.
+    #[arg(long)]
+    infrared_socket: Option<PathBuf>,
     /// Host-mapped UID of Android's vibrator service (system).
     #[arg(long, default_value_t = 1000)]
     haptics_uid: u32,
@@ -104,6 +109,9 @@ struct Arguments {
     /// Host-mapped UID of Android's sensor service (system).
     #[arg(long, default_value_t = 1000)]
     sensors_uid: u32,
+    /// Host-mapped UID of Android's consumer IR service (system).
+    #[arg(long, default_value_t = 1000)]
+    infrared_uid: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -115,6 +123,7 @@ enum Endpoint {
     Location,
     Brightness,
     Sensors,
+    Infrared,
 }
 
 /// The system bus, connected when first needed and again after a failure.
@@ -424,6 +433,7 @@ fn endpoint_of(path: &Path) -> Option<Endpoint> {
         "location.sock" => Some(Endpoint::Location),
         "brightness.sock" => Some(Endpoint::Brightness),
         "sensors.sock" => Some(Endpoint::Sensors),
+        "infrared.sock" => Some(Endpoint::Infrared),
         _ => None,
     }
 }
@@ -480,13 +490,16 @@ fn listeners(arguments: &Arguments) -> io::Result<Vec<(Endpoint, SeqPacketListen
         if let Some(path) = &arguments.sensors_socket {
             listeners.push((Endpoint::Sensors, bind(path)?));
         }
+        if let Some(path) = &arguments.infrared_socket {
+            listeners.push((Endpoint::Infrared, bind(path)?));
+        }
         return Ok(listeners);
     }
     let count: i32 = std::env::var("LISTEN_FDS")
         .ok()
         .and_then(|value| value.parse().ok())
-        .filter(|count| (1..=7).contains(count))
-        .ok_or_else(|| io::Error::other("devices needs one to seven activation sockets"))?;
+        .filter(|count| (1..=8).contains(count))
+        .ok_or_else(|| io::Error::other("devices needs one to eight activation sockets"))?;
     let mut listeners = Vec::new();
     for raw in 3..3 + count {
         // SAFETY: fcntl validates the inherited descriptor before we own it.
@@ -541,6 +554,7 @@ fn run(arguments: &Arguments) -> io::Result<()> {
     check_peer_uid_mapping(&mapping, arguments.location_uid)?;
     check_peer_uid_mapping(&mapping, arguments.brightness_uid)?;
     check_peer_uid_mapping(&mapping, arguments.sensors_uid)?;
+    check_peer_uid_mapping(&mapping, arguments.infrared_uid)?;
     end_on_request()?;
     let listeners = listeners(arguments)?;
     if listeners.is_empty() {
@@ -564,6 +578,7 @@ fn run(arguments: &Arguments) -> io::Result<()> {
             Endpoint::Location => arguments.location_uid,
             Endpoint::Brightness => arguments.brightness_uid,
             Endpoint::Sensors => arguments.sensors_uid,
+            Endpoint::Infrared => arguments.infrared_uid,
         };
         accepting.push(std::thread::spawn(move || -> io::Result<()> {
             loop {
@@ -601,6 +616,7 @@ fn run(arguments: &Arguments) -> io::Result<()> {
                         Endpoint::Location => location::serve(&Arc::new(socket)),
                         Endpoint::Brightness => brightness::serve(&Arc::new(socket), &bus),
                         Endpoint::Sensors => sensors::serve(&Arc::new(socket)),
+                        Endpoint::Infrared => infrared::serve(&socket),
                         _ => serve(&socket, endpoint, &haptics, &bus),
                     };
                     if let Err(error) = served {
@@ -725,6 +741,10 @@ mod tests {
         assert!(matches!(
             endpoint_of(Path::new("/run/user/1000/droidloom/sensors.sock")),
             Some(Endpoint::Sensors)
+        ));
+        assert!(matches!(
+            endpoint_of(Path::new("/run/user/1000/droidloom/infrared.sock")),
+            Some(Endpoint::Infrared)
         ));
         assert!(endpoint_of(Path::new("/run/user/1000/droidloom/audio.sock")).is_none());
     }

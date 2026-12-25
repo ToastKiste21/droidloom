@@ -181,9 +181,9 @@ rust_binary {
     ],
 }
 
-// Records between the vibrator, camera, fingerprint, GNSS and sensors HALs and
-// the host user's device broker, which reaches hapticd, braun, fprintd, dmail
-// and the motion sensors.
+// Records between the vibrator, camera, fingerprint, GNSS, sensors and IR HALs
+// and the host user's device broker, which reaches hapticd, braun, fprintd,
+// dmail, the sensors and the infrared transmitter.
 rust_library {
     name: "libdroidloom_device_protocol",
     crate_name: "droidloom_device_protocol",
@@ -217,6 +217,24 @@ rust_binary {
         "libdroidloom_denial_ipc",
         "libdroidloom_device_protocol",
         "libdroidloom_haptics",
+    ],
+}
+
+// Consumer IR AIDL V1 service: signals on the host's infrared transmitter.
+rust_binary {
+    name: "android.hardware.ir-service.droidloom",
+    crate_name: "droidloom_infrared_service",
+    crate_root: "android/infrared/droidloom-infrared-service/src/main.rs",
+    edition: "2024",
+    vendor: true,
+    relative_install_path: "hw",
+    init_rc: ["android/device/droidloom_arm64/droidloom-infrared.rc"],
+    vintf_fragments: ["android/device/droidloom_arm64/droidloom-infrared.xml"],
+    rustlibs: [
+        "android.hardware.ir-V1-rust",
+        "libbinder_rs",
+        "libdroidloom_denial_ipc",
+        "libdroidloom_device_protocol",
     ],
 }
 

@@ -1133,6 +1133,7 @@ pub fn build_targets(
         "android/gpu",
         "android/power",
         "android/haptics",
+        "android/infrared",
         "android/location",
         "android/sensors",
         "android/camera",

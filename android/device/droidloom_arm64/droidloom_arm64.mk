@@ -48,6 +48,7 @@ PRODUCT_PACKAGES += \
     android.hardware.vibrator-service.droidloom \
     android.hardware.gnss-service.droidloom \
     android.hardware.sensors-service.droidloom \
+    android.hardware.ir-service.droidloom \
     android.hardware.camera.provider-service.droidloom \
     android.hardware.media.c2-service.droidloom \
     droidloom-authentication-service \
