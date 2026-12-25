@@ -12,7 +12,6 @@ use std::{
 
 use crate::identity::Identity;
 
-const DIRECTORY: &str = "android-properties";
 // Include both current and legacy paths used by the pinned init property loader,
 // including canonical targets behind *_dlkm/etc symlinks.
 const FILES: &[&str] = &[
@@ -171,15 +170,15 @@ pub(crate) fn product_properties(original: &str, identity: &Identity) -> String 
     output
 }
 
-/// Prepare private overlays after package overrides, without modifying images.
+/// Prepare private overlays in the new `directory` after package overrides,
+/// without modifying images.
 pub(crate) fn prepare(
     root: &Path,
-    runtime: &Path,
+    directory: &Path,
     identity: &Identity,
 ) -> io::Result<Vec<(PathBuf, PathBuf)>> {
-    let directory = runtime.join(DIRECTORY);
-    fs::create_dir(&directory)?;
-    fs::set_permissions(&directory, fs::Permissions::from_mode(0o755))?;
+    fs::create_dir(directory)?;
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o755))?;
     let mut overlays = Vec::new();
     for (index, relative) in FILES.iter().enumerate() {
         let target = root.join(relative);
@@ -213,22 +212,6 @@ pub(crate) fn prepare(
         overlays.push((source, target));
     }
     Ok(overlays)
-}
-
-pub(crate) fn cleanup(runtime: &Path) -> io::Result<()> {
-    let directory = runtime.join(DIRECTORY);
-    for index in 0..FILES.len() {
-        match fs::remove_file(directory.join(format!("{index}.prop"))) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    match fs::remove_dir(directory) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
 }
 
 #[cfg(test)]
@@ -342,10 +325,9 @@ mod tests {
         };
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path().join("root");
-        let runtime = temporary.path().join("runtime");
+        let directory = temporary.path().join("properties");
         fs::create_dir_all(root.join("system")).unwrap();
         fs::create_dir_all(root.join("product/etc")).unwrap();
-        fs::create_dir(&runtime).unwrap();
         let original = "ro.debuggable=1\nro.build.tags=test-keys\nro.product.model=Droidloom\n";
         fs::write(root.join("system/build.prop"), original).unwrap();
         fs::write(
@@ -354,7 +336,7 @@ mod tests {
         )
         .unwrap();
         symlink("/etc/build.prop", root.join("product/build.prop")).unwrap();
-        let overlays = prepare(&root, &runtime, &identity).unwrap();
+        let overlays = prepare(&root, &directory, &identity).unwrap();
         assert_eq!(overlays.len(), 1);
         let (source, target) = &overlays[0];
         assert_eq!(target, &root.join("system/build.prop"));
@@ -367,8 +349,5 @@ mod tests {
             0o644
         );
         assert_eq!(fs::read_to_string(target).unwrap(), original);
-        cleanup(&runtime).unwrap();
-        cleanup(&runtime).unwrap();
-        assert!(!runtime.join(DIRECTORY).exists());
     }
 }

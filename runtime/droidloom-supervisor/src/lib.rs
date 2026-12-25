@@ -23,6 +23,7 @@ pub mod host_storage;
 mod identity;
 pub mod linux_plan;
 mod package_cache;
+mod runtime_dir;
 pub mod storage_backup;
 pub mod storage_migration;
 mod tracing;
@@ -35,6 +36,8 @@ use std::path::{Component, Path, PathBuf};
 use droidloom_contracts::MIN_SUBORDINATE_IDS;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use runtime_dir::RuntimeDir;
 
 /// Stable identifier for the single Android cell owned by a host user.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -259,7 +262,7 @@ pub struct CellSpec {
     /// Android shares their host filesystem capacity; no writable disk images.
     pub data_dir: PathBuf,
     /// Ephemeral cell directory below `/run/droidloom/cells`.
-    pub runtime_dir: PathBuf,
+    pub runtime_dir: RuntimeDir,
     /// The GPU Android renders on: `auto`, a vendor or a PCI address
     /// (`host_gpu`). Setup turns it into `render_node` and
     /// `graphics_backend`.

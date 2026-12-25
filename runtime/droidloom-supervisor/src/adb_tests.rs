@@ -192,24 +192,6 @@ fn authentication_overrides_insecure_defaults_and_preserves_other_properties() {
     assert_eq!(authenticated_properties(&properties), properties);
 }
 
-#[test]
-fn cleanup_removes_only_generated_configuration_and_is_idempotent() {
-    let directory = tempfile::tempdir().unwrap();
-    let adb = directory.path().join(DIRECTORY);
-    fs::create_dir(&adb).unwrap();
-    for name in [KEYS_FILE, "init.rc", "build.prop"] {
-        fs::write(adb.join(name), "generated").unwrap();
-    }
-    fs::write(directory.path().join("unrelated"), "keep").unwrap();
-    cleanup(directory.path()).unwrap();
-    cleanup(directory.path()).unwrap();
-    assert!(!adb.exists());
-    assert_eq!(
-        fs::read_to_string(directory.path().join("unrelated")).unwrap(),
-        "keep"
-    );
-}
-
 /// A real, isolated ADB server talking to a minimal Android wire-protocol peer.
 /// No default ADB server, real device, or user's key is touched.
 #[test]

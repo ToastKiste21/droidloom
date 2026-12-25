@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::runtime_dir::Entry;
 use crate::{CONSTRUCTION_ORDER, CellBackend, CellId, CellSpec, LifecycleStep, SpecError};
 
-const CELL_ROOT: &str = "root";
 const CGROUP_ROOT: &str = "/sys/fs/cgroup/droidloom";
 
 /// Complete construction and reverse teardown plan.
@@ -436,7 +436,7 @@ fn construction_operations(spec: &CellSpec, step: LifecycleStep) -> Vec<LinuxOpe
                 gid_count: spec.subordinate_gids.count,
             },
             LinuxOperation::CreateDirectory {
-                path: spec.runtime_dir.clone(),
+                path: spec.runtime_dir.as_path().to_owned(),
                 mode: 0o700,
             },
             LinuxOperation::CreateDirectory {
@@ -444,7 +444,7 @@ fn construction_operations(spec: &CellSpec, step: LifecycleStep) -> Vec<LinuxOpe
                 mode: 0o700,
             },
             LinuxOperation::CreateDirectory {
-                path: spec.runtime_dir.join(CELL_ROOT),
+                path: spec.runtime_dir.entry(Entry::Root),
                 mode: 0o700,
             },
         ],
@@ -505,7 +505,7 @@ fn construction_operations(spec: &CellSpec, step: LifecycleStep) -> Vec<LinuxOpe
             },
         ],
         LifecycleStep::PublishHandle => vec![LinuxOperation::PublishHandle {
-            path: spec.runtime_dir.join("control.sock"),
+            path: spec.runtime_dir.as_path().join("control.sock"),
             owner_uid: spec.host_uid,
             mode: 0o600,
         }],
@@ -791,7 +791,7 @@ fn mount(
 fn teardown_operations(spec: &CellSpec, step: LifecycleStep) -> Vec<LinuxOperation> {
     match step {
         LifecycleStep::PublishHandle => vec![LinuxOperation::UnpublishHandle {
-            path: spec.runtime_dir.join("control.sock"),
+            path: spec.runtime_dir.as_path().join("control.sock"),
         }],
         LifecycleStep::StartAndroidInit => vec![LinuxOperation::StopAndroidInit {
             grace_milliseconds: 5_000,
@@ -864,7 +864,7 @@ fn teardown_operations(spec: &CellSpec, step: LifecycleStep) -> Vec<LinuxOperati
         LifecycleStep::CreateNamespaces => vec![LinuxOperation::DestroyNamespaceLeader],
         LifecycleStep::ReserveIdentity => vec![LinuxOperation::ReleaseIdentity {
             cell: spec.id(),
-            runtime_dir: spec.runtime_dir.clone(),
+            runtime_dir: spec.runtime_dir.as_path().to_owned(),
         }],
     }
 }

@@ -16,9 +16,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::CellSpec;
+use crate::runtime_dir::Entry;
 
 pub(crate) const ENDPOINT: &str = "10.177.0.2:5555";
-pub(crate) const DIRECTORY: &str = "adb";
 pub(crate) const KEYS_FILE: &str = "keys";
 const ADB: &str = "adb";
 /// Where the owner's tools are; the last directory is NixOS's.
@@ -445,7 +445,7 @@ impl AdbConnection {
         }
         let client = AdbClient::for_uid(spec.host_uid)?;
         let key = client.public_key()?;
-        let directory = spec.runtime_dir.join(DIRECTORY);
+        let directory = spec.runtime_dir.entry(Entry::Adb);
         fs::create_dir(&directory)?;
         fs::write(directory.join(KEYS_FILE), key)?;
         Ok(Some(client))
@@ -535,19 +535,3 @@ pub(crate) fn authenticated_properties(original: &str) -> String {
 #[cfg(test)]
 #[path = "adb_tests.rs"]
 mod tests;
-
-pub(crate) fn cleanup(runtime: &Path) -> io::Result<()> {
-    let directory = runtime.join(DIRECTORY);
-    for name in [KEYS_FILE, "init.rc", "build.prop"] {
-        match fs::remove_file(directory.join(name)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    match fs::remove_dir(directory) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
-}

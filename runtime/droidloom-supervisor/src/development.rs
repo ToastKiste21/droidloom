@@ -25,6 +25,7 @@ use thiserror::Error;
 
 use crate::adb::AdbConnection;
 use crate::development_network::DevelopmentNetwork;
+use crate::runtime_dir::Entry;
 use crate::{CellSpec, SpecError};
 
 const EROFS_MAGIC_OFFSET: u64 = 1024;
@@ -40,7 +41,6 @@ const ANDROID_LMKD_ID: u32 = 1069;
 /// lmkd's writable process view below the cell's private /dev.
 const LMKD_PROCESS_VIEW: &str = "droidloom-lmkd/proc";
 const MEDIA_PROVIDER_PACKAGE: &str = "com.android.providers.media.module";
-const DEVELOPMENT_SYSTEM_LOWER: &str = "system-lower";
 const BINDERFS_NAME_MAX: usize = 255;
 const BINDERFS_DEVICE_NAME_BYTES: usize = BINDERFS_NAME_MAX + 1;
 const ANDROID_DENIAL_SOCKET: &str = "dev/socket/droidloom/denial";
@@ -61,7 +61,6 @@ compile_error!("Droidloom supports only aarch64 and x86_64 hosts");
 const DRM_DEVICE_MAJOR: u64 = 226;
 const DRM_RENDER_MINOR_BASE: u64 = 128;
 const MAX_RENDER_NODE_UEVENT_BYTES: usize = 64 * 1024;
-const PRIVATE_SYSCTL_DIRECTORY: &str = "android-private-sysctls";
 const PRIVATE_NET_CORE_DIRECTORY: &str = "net-core";
 const PRIVATE_BPF_SYSCTLS: [(&str, &str); 2] =
     [("bpf_jit_enable", "1\n"), ("bpf_jit_kallsyms", "1\n")];
@@ -684,106 +683,9 @@ fn stop_idmap_namespace(child: &mut Child) -> Result<(), DevelopmentError> {
 }
 
 fn cleanup_runtime_directory(spec: &CellSpec) -> Result<(), DevelopmentError> {
-    crate::app_properties::cleanup(&spec.runtime_dir)
-        .map_err(|source| io_error("remove Android application properties", source))?;
-    crate::adb::cleanup(&spec.runtime_dir)
-        .map_err(|source| io_error("remove private ADB configuration", source))?;
-    for (path, context) in [
-        (
-            spec.runtime_dir.join("android-cmdline"),
-            "remove Android development cmdline",
-        ),
-        (
-            spec.runtime_dir.join("android-bootconfig"),
-            "remove Android development bootconfig",
-        ),
-        (
-            spec.runtime_dir.join("android-product.prop"),
-            "remove Android product properties",
-        ),
-        (
-            spec.runtime_dir.join("android-servicemanager.rc"),
-            "remove servicemanager service",
-        ),
-        (
-            spec.runtime_dir.with_extension("keymint.sock"),
-            "remove host keymint relay socket",
-        ),
-    ] {
-        match fs::remove_file(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(source) => return Err(io_error(context, source)),
-        }
-    }
-    let cgroup_policy = spec.runtime_dir.join("cgroup-policy");
-    if cgroup_policy.exists() {
-        for entry in
-            fs::read_dir(&cgroup_policy).map_err(|e| io_error("read cgroup policy directory", e))?
-        {
-            let entry = entry.map_err(|e| io_error("read cgroup policy entry", e))?;
-            fs::remove_file(entry.path())
-                .map_err(|e| io_error("remove generated cgroup policy", e))?;
-        }
-        fs::remove_dir(cgroup_policy).map_err(|e| io_error("remove cgroup policy directory", e))?;
-    }
-    let private_sysctls = spec.runtime_dir.join(PRIVATE_SYSCTL_DIRECTORY);
-    let private_net_core = private_sysctls.join(PRIVATE_NET_CORE_DIRECTORY);
-    match fs::read_dir(&private_net_core) {
-        Ok(entries) => {
-            for entry in entries {
-                let entry =
-                    entry.map_err(|source| io_error("read private net.core entry", source))?;
-                if !entry
-                    .file_type()
-                    .map_err(|source| io_error("stat private net.core entry", source))?
-                    .is_file()
-                {
-                    return Err(DevelopmentError::InvalidInput(format!(
-                        "unexpected non-file in private net.core directory: {}",
-                        entry.path().display()
-                    )));
-                }
-                fs::remove_file(entry.path())
-                    .map_err(|source| io_error("remove private net.core entry", source))?;
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(source) => return Err(io_error("read private net.core directory", source)),
-    }
-    match fs::remove_file(private_sysctls.join("unprivileged_bpf_disabled")) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(source) => return Err(io_error("remove private unprivileged-BPF control", source)),
-    }
-    match fs::remove_dir(&private_net_core) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(source) => return Err(io_error("remove private net.core sysctl directory", source)),
-    }
-    match fs::remove_dir(&private_sysctls) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(source) => return Err(io_error("remove private Android sysctl directory", source)),
-    }
-    for (directory, context) in [
-        ("root", "remove development runtime root"),
-        (
-            DEVELOPMENT_SYSTEM_LOWER,
-            "remove development system lower directory",
-        ),
-    ] {
-        match fs::remove_dir(spec.runtime_dir.join(directory)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(source) => return Err(io_error(context, source)),
-        }
-    }
-    match fs::remove_dir(&spec.runtime_dir) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(io_error("remove development runtime directory", source)),
-    }
+    spec.runtime_dir
+        .remove()
+        .map_err(|source| io_error("remove development runtime directory", source))
 }
 
 /// Assemble the already-private namespace and replace the current process
@@ -799,8 +701,8 @@ fn cleanup_runtime_directory(spec: &CellSpec) -> Result<(), DevelopmentError> {
 pub fn enter_development_cell(spec: &CellSpec) -> Result<(), DevelopmentError> {
     validate_development_inputs(spec)?;
     make_mounts_private()?;
-    let root = spec.runtime_dir.join("root");
-    let system_lower = spec.runtime_dir.join(DEVELOPMENT_SYSTEM_LOWER);
+    let root = spec.runtime_dir.entry(Entry::Root);
+    let system_lower = spec.runtime_dir.entry(Entry::SystemLower);
     mount_read_only_image(&spec.image_dir.join("images/system.img"), &system_lower)?;
     mount_synthetic_system_root(&system_lower, &root)?;
     mount_read_only_image(
@@ -916,8 +818,12 @@ pub fn enter_development_cell(spec: &CellSpec) -> Result<(), DevelopmentError> {
         eprintln!("droidloom-supervisor: Android starts without NFC: {error}");
     }
     let identity = crate::identity::host();
-    for (source, target) in crate::app_properties::prepare(&root, &spec.runtime_dir, &identity)
-        .map_err(|source| io_error("prepare Android application properties", source))?
+    for (source, target) in crate::app_properties::prepare(
+        &root,
+        &spec.runtime_dir.entry(Entry::AppProperties),
+        &identity,
+    )
+    .map_err(|source| io_error("prepare Android application properties", source))?
     {
         bind_mount(&source, &target, true)?;
     }
@@ -1022,23 +928,24 @@ fn pivot_into_cell_root(root: &Path) -> Result<(), DevelopmentError> {
 }
 
 fn prepare_host_directories(spec: &CellSpec) -> Result<(), DevelopmentError> {
-    if spec.runtime_dir.exists() {
+    let runtime_dir = spec.runtime_dir.as_path();
+    if runtime_dir.exists() {
         return Err(DevelopmentError::InvalidInput(format!(
             "runtime directory {} already exists; choose a fresh path",
-            spec.runtime_dir.display()
+            runtime_dir.display()
         )));
     }
-    for (directory, context) in [
-        ("root", "create development runtime root"),
+    for (entry, context) in [
+        (Entry::Root, "create development runtime root"),
         (
-            DEVELOPMENT_SYSTEM_LOWER,
+            Entry::SystemLower,
             "create development system lower directory",
         ),
     ] {
-        fs::create_dir_all(spec.runtime_dir.join(directory))
+        fs::create_dir_all(spec.runtime_dir.entry(entry))
             .map_err(|source| io_error(context, source))?;
     }
-    set_mode(&spec.runtime_dir, 0o700)?;
+    set_mode(runtime_dir, 0o700)?;
     let data = fs::metadata(&spec.data_dir)
         .map_err(|source| io_error("stat Android storage parent", source))?;
     if !data.is_dir() {
@@ -1611,7 +1518,7 @@ fn project_private_bpf_sysctls(spec: &CellSpec, root: &Path) -> Result<(), Devel
     // a cell must never mutate the host's copies. Bind ephemeral files over
     // only those three procfs nodes so Android observes its own successful
     // writes while the host controls remain unchanged.
-    let source_directory = spec.runtime_dir.join(PRIVATE_SYSCTL_DIRECTORY);
+    let source_directory = spec.runtime_dir.entry(Entry::PrivateSysctls);
     fs::create_dir(&source_directory)
         .map_err(|source| io_error("create private Android sysctl directory", source))?;
 
@@ -2123,7 +2030,7 @@ fn create_private_dev(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
             bind_mount(&socket, &target, false)?;
         }
     }
-    let keymint_socket = spec.runtime_dir.with_extension("keymint.sock");
+    let keymint_socket = spec.runtime_dir.keymint_socket();
     if keymint_socket.exists() {
         if !fs::symlink_metadata(&keymint_socket)
             .map_err(|source| io_error("stat host keymint relay socket", source))?
@@ -2316,7 +2223,7 @@ fn expose_v4l2_codec_devices(root: &Path) {
 }
 
 fn bind_boot_parameters(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentError> {
-    let cmdline = spec.runtime_dir.join("android-cmdline");
+    let cmdline = spec.runtime_dir.entry(Entry::Cmdline);
     fs::write(
         &cmdline,
         concat!(
@@ -2340,7 +2247,7 @@ fn bind_boot_parameters(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentE
     if !bootconfig.exists() {
         return Ok(());
     }
-    let empty = spec.runtime_dir.join("android-bootconfig");
+    let empty = spec.runtime_dir.entry(Entry::Bootconfig);
     fs::write(&empty, b"")
         .map_err(|source| io_error("write Android development bootconfig", source))?;
     bind_mount(&empty, &bootconfig, true)
@@ -2354,7 +2261,7 @@ fn bind_development_cgroups(
     // Android mounts or activates every controller it is told about, and each
     // one it cannot use fails again at every profile application. Describe
     // only the controllers the cell provides, and fit the profiles to them.
-    let directory = spec.runtime_dir.join("cgroup-policy");
+    let directory = spec.runtime_dir.entry(Entry::CgroupPolicy);
     fs::create_dir(&directory).map_err(|e| io_error("create cgroup policy directory", e))?;
     let mut config: serde_json::Value =
         serde_json::from_str(DEVELOPMENT_CGROUPS).expect("embedded cgroup configuration is valid");
@@ -2508,7 +2415,7 @@ fn bind_host_device_features(spec: &CellSpec, root: &Path) -> Result<(), Develop
         declared.push_str(&format!("    <feature name=\"{feature}\" />\n"));
     }
     declared.push_str("</permissions>\n");
-    let source = spec.runtime_dir.join("host-devices.xml");
+    let source = spec.runtime_dir.entry(Entry::HostDevices);
     fs::write(&source, declared)
         .map_err(|source| io_error("write Android host device features", source))?;
     set_mode(&source, 0o644)?;
@@ -2568,7 +2475,7 @@ fn bind_nfc_features(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErro
     if !target.is_file() || !root.join("dev/st21nfc").exists() {
         return Ok(());
     }
-    let source = spec.runtime_dir.join("nfc.xml");
+    let source = spec.runtime_dir.entry(Entry::Nfc);
     fs::write(
         &source,
         nfc_features(Path::new(NFC_CARD_EMULATION).exists()),
@@ -2579,7 +2486,7 @@ fn bind_nfc_features(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErro
 }
 
 fn bind_adb_configuration(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentError> {
-    let directory = spec.runtime_dir.join(crate::adb::DIRECTORY);
+    let directory = spec.runtime_dir.entry(Entry::Adb);
     let keys = directory.join(crate::adb::KEYS_FILE);
     if !keys.exists() {
         return Ok(());
@@ -2666,7 +2573,7 @@ fn bind_product_properties(
         }
         _ => properties,
     };
-    let source = spec.runtime_dir.join("android-product.prop");
+    let source = spec.runtime_dir.entry(Entry::ProductProperties);
     fs::write(&source, properties)
         .map_err(|source| io_error("write Android product properties", source))?;
     set_mode(&source, 0o644)?;
@@ -2684,7 +2591,7 @@ fn bind_root_servicemanager(spec: &CellSpec, root: &Path) -> Result<(), Developm
     let service = root_servicemanager(&original).ok_or_else(|| {
         DevelopmentError::InvalidInput("servicemanager.rc has no `user system` line".into())
     })?;
-    let source = spec.runtime_dir.join("android-servicemanager.rc");
+    let source = spec.runtime_dir.entry(Entry::Servicemanager);
     fs::write(&source, service).map_err(|e| io_error("write servicemanager service", e))?;
     set_mode(&source, 0o644)?;
     bind_mount(&source, &target, true)
@@ -2698,7 +2605,7 @@ fn root_servicemanager(original: &str) -> Option<String> {
 }
 
 fn bind_cpu_policy(spec: &CellSpec, root: &Path, policy: &str) -> Result<(), DevelopmentError> {
-    let directory = spec.runtime_dir.join("cgroup-policy");
+    let directory = spec.runtime_dir.entry(Entry::CgroupPolicy);
     // Preserve the already projected init file, including the classpath and
     // shared-kernel adaptations. The appended on-init action follows AOSP's
     // cpuset defaults and completes before services are started.
@@ -2945,6 +2852,60 @@ fn io_error(context: &str, source: io::Error) -> DevelopmentError {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// The names as a phone with a flash light and NFC has them, spelled out:
+    /// a start finds the directory as it was, whoever wrote it.
+    #[test]
+    fn a_stopped_cell_leaves_no_file_in_its_runtime_directory() {
+        let parent = tempfile::tempdir().unwrap();
+        let runtime = parent.path().join("u1000");
+        for file in [
+            "adb/build.prop",
+            "adb/init.rc",
+            "adb/keys",
+            "android-bootconfig",
+            "android-cmdline",
+            "android-private-sysctls/net-core/bpf_jit_enable",
+            "android-private-sysctls/net-core/bpf_jit_kallsyms",
+            "android-private-sysctls/net-core/rmem_max",
+            "android-private-sysctls/unprivileged_bpf_disabled",
+            "android-product.prop",
+            "android-properties/0.prop",
+            "android-properties/14.prop",
+            "android-servicemanager.rc",
+            "cgroup-policy/cgroups.json",
+            "cgroup-policy/init.rc",
+            "cgroup-policy/profiles-0.json",
+            "cgroup-policy/surfaceflinger.rc",
+            "host-devices.xml",
+            "nfc.xml",
+        ] {
+            let path = runtime.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        for mount_point in ["root", "system-lower"] {
+            fs::create_dir(runtime.join(mount_point)).unwrap();
+        }
+        fs::write(parent.path().join("u1000.keymint.sock"), "").unwrap();
+        let ids = serde_json::json!({"start": 200_000, "count": 100_000});
+        let spec = serde_json::from_value(serde_json::json!({
+            "host_uid": 1000,
+            "subordinate_uids": ids,
+            "subordinate_gids": ids,
+            "image_dir": "/images",
+            "vendor_image": "/images/vendor.raw.img",
+            "data_dir": "/data",
+            "runtime_dir": runtime,
+            "render_node": "/dev/dri/renderD128",
+            "denial_socket": "/native-bridge.sock",
+        }))
+        .unwrap();
+        for _ in 0..2 {
+            cleanup_runtime_directory(&spec).unwrap();
+            assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
+        }
+    }
 
     #[test]
     fn only_devices_the_host_has_become_features() {

@@ -17,6 +17,7 @@ use std::process::Stdio;
 use crate::CellSpec;
 use crate::development::DevelopmentError;
 use crate::dhcp_responder::{DhcpResponder, Lease};
+use crate::runtime_dir::{Entry, RuntimeDir};
 
 const HOST_IPV4_CIDR: &str = "10.177.0.1/30";
 const CELL_IPV4_CIDR: &str = "10.177.0.2/32";
@@ -31,7 +32,6 @@ const LEASE: Lease = Lease {
     prefix_len: 30,
 };
 const IPV4_FORWARD_PATH: &str = "/proc/sys/net/ipv4/ip_forward";
-const IPV4_FORWARD_STATE_FILE: &str = "host-ipv4-forward.before";
 const NETNS_DIR: &str = "/run/netns";
 const NET_CLASS_DIR: &str = "/sys/class/net";
 
@@ -58,7 +58,7 @@ impl NetworkNames {
 /// Live host-owned networking objects for one development cell.
 pub(crate) struct DevelopmentNetwork {
     names: NetworkNames,
-    runtime_dir: PathBuf,
+    runtime_dir: RuntimeDir,
     resources: Vec<NetworkResource>,
     previous_ipv4_forward: Option<String>,
     dhcp: Option<DhcpResponder>,
@@ -284,7 +284,7 @@ table ip {nat_table} {{
             );
         }
 
-        let forwarding_state = spec.runtime_dir.join(IPV4_FORWARD_STATE_FILE);
+        let forwarding_state = spec.runtime_dir.entry(Entry::Ipv4Forward);
         match fs::read_to_string(&forwarding_state) {
             Ok(previous) => {
                 record_error(
@@ -316,7 +316,7 @@ table ip {nat_table} {{
     fn forwarding_state_path(&self) -> PathBuf {
         // `runtime_dir` has already been created mode 0700 before networking
         // starts, so this recovery record is not exposed to the Android cell.
-        self.runtime_dir.join(IPV4_FORWARD_STATE_FILE)
+        self.runtime_dir.entry(Entry::Ipv4Forward)
     }
 }
 
@@ -469,7 +469,7 @@ mod tests {
             shared_storage_directories: Vec::new(),
             share_user_folders: false,
             data_dir: PathBuf::from("/data"),
-            runtime_dir: PathBuf::from("/run/droidloom/cells/test"),
+            runtime_dir: "/run/droidloom/cells/test".into(),
             gpu: Default::default(),
             render_node: PathBuf::from("/dev/dri/renderD128"),
             graphics_backend: crate::GraphicsBackend::default(),
