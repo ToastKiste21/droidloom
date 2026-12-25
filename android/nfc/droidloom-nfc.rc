@@ -1,0 +1,10 @@
+# Android's own NCI extensions are newer than the firmware of these controllers.
+# As properties, because the base image's NFC overlay says otherwise and beats
+# an overlay from the vendor partition.
+on early-init
+    setprop ro.nfc.observe_mode_supported false
+    setprop ro.nfc.get_caps_supported false
+
+# Unset, the NFC process logs each step, tag data included.
+on early-boot
+    setprop persist.nfc.debug_enabled false

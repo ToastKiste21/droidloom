@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<permissions>
+    <!--
+      Empty on purpose. On a host with an NFC controller the supervisor binds a
+      file over this one that declares the features. Without them Android keeps
+      no NFC process.
+    -->
+</permissions>

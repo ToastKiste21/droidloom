@@ -1,0 +1,196 @@
+diff --git a/aidl/hal_st21nfc.cc b/aidl/hal_st21nfc.cc
+index 764a98e..fcbc265 100644
+--- a/aidl/hal_st21nfc.cc
++++ b/aidl/hal_st21nfc.cc
+@@ -20,11 +20,14 @@
+  *
+  ******************************************************************************/
+ 
++#include <android-base/file.h>
+ #include <android-base/properties.h>
+ #include <dlfcn.h>
+ #include <errno.h>
+ #include <string.h>
+ 
++#include <string>
++
+ #include "StNfc_hal_api.h"
+ #include "android_logmsg.h"
+ #include "hal_config.h"
+@@ -278,6 +281,40 @@ static void async_callback_post(nfc_event_t event, nfc_status_t event_status) {
+ }
+ /* ------ */
+ 
++// Whether Android declares host card emulation. The host decides that when the
++// cell starts, with this file.
++static bool card_emulation = false;
++
++static bool CardEmulationDeclared() {
++  std::string features;
++  return android::base::ReadFileToString(
++             "/vendor/etc/permissions/droidloom-nfc.xml", &features) &&
++         features.find("\"android.hardware.nfc.hce\"") != std::string::npos;
++}
++
++// Android's stack has the chip listen as a card even without that feature, and
++// its NFC process then crashes as soon as a reader answers. Copies RF_DISCOVER
++// without the listen technologies.
++static uint16_t DiscoverWithoutListening(uint16_t data_len,
++                                         const uint8_t* p_data, uint8_t* cmd) {
++  uint16_t len = 4;
++  for (uint16_t i = 4; i + 1 < data_len; i += 2) {
++    if (p_data[i] & 0x80) continue;
++    cmd[len++] = p_data[i];
++    cmd[len++] = p_data[i + 1];
++  }
++  if (len == 4) {
++    // The command may not be empty: poll for NFC-A in every tenth period.
++    cmd[len++] = 0x00;
++    cmd[len++] = 0x0a;
++  }
++  cmd[0] = p_data[0];
++  cmd[1] = p_data[1];
++  cmd[2] = len - 3;
++  cmd[3] = (len - 4) / 2;
++  return len;
++}
++
+ int StNfc_hal_open(nfc_stack_callback_t* p_cback,
+                    nfc_stack_data_callback_t* p_data_cback) {
+   bool result = false;
+@@ -295,6 +332,7 @@ int StNfc_hal_open(nfc_stack_callback_t* p_cback,
+   dev.p_data_cback = p_data_cback;
+   // Initialize and get global logging level
+   InitializeSTLogLevel();
++  card_emulation = CardEmulationDeclared();
+ 
+   if ((hal_is_closed || !async_callback_data.thread_running) &&
+       (async_callback_thread_start() != 0)) {
+@@ -308,6 +346,9 @@ int StNfc_hal_open(nfc_stack_callback_t* p_cback,
+   if (!result || !(dev.hHAL)) {
+     async_callback_post(HAL_NFC_OPEN_CPLT_EVT, HAL_NFC_STATUS_FAILED);
+     (void)pthread_mutex_unlock(&hal_mtx);
++    // Nothing closes a HAL that never opened. Left running, this thread would
++    // compete with the next open's for its events and lose the close event.
++    async_callback_thread_end();
+     return -1;  // We are doomed, stop it here, NOW !
+   }
+   hal_is_closed = 0;
+@@ -354,6 +395,12 @@ int StNfc_hal_write(uint16_t data_len, const uint8_t* p_data) {
+ 
+   HALHANDLE hHAL = dev.hHAL;
+ 
++  if (!card_emulation && data_len >= 4 && p_data[0] == 0x21 &&
++      p_data[1] == 0x03) {
++    data_len = DiscoverWithoutListening(data_len, p_data, nci_cmd);
++    p_data = nci_cmd;
++  }
++
+   if (data_len == 4 &&
+       !memcmp(p_data, NCI_QUERY_ANDROID_PASSIVE_OBSERVER_PREFIX,
+               sizeof(NCI_QUERY_ANDROID_PASSIVE_OBSERVER_PREFIX))) {
+diff --git a/st21nfc/Android.bp b/st21nfc/Android.bp
+index 4ebbb04..3bbed64 100644
+--- a/st21nfc/Android.bp
++++ b/st21nfc/Android.bp
+@@ -58,7 +58,6 @@ cc_library_shared {
+         "libbase",
+         "libcutils",
+         "libhardware",
+-        "libhardware_legacy",
+         "libhidlbase",
+         "liblog",
+         "libutils",
+diff --git a/st21nfc/adaptation/i2clayer.cc b/st21nfc/adaptation/i2clayer.cc
+index d48d318..9cac653 100644
+--- a/st21nfc/adaptation/i2clayer.cc
++++ b/st21nfc/adaptation/i2clayer.cc
+@@ -95,9 +95,10 @@ static void* I2cWorkerThread(void* arg) {
+   bool readOk = false;
+   int eventNum = (notifyResetRequest <= 0) ? 2 : 3;
+   bool resetting = false;
++  bool gone = false;
+ 
+   do {
+-    event_table[0].fd = fidI2c;
++    event_table[0].fd = gone ? -1 : fidI2c;
+     event_table[0].events = POLLIN;
+     event_table[0].revents = 0;
+ 
+@@ -123,7 +124,15 @@ static void* I2cWorkerThread(void* arg) {
+       break;
+     }
+ 
+-    if (event_table[0].revents & POLLIN) {
++    if (event_table[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
++      // The driver took the chip away. Without this the poll would spin.
++      // Commands keep being read, so that the layer can still be closed.
++      STLOG_HAL_E("the NFC device is gone\n");
++      HalEventLogger::getInstance().log() << "NFC device gone" << std::endl;
++      gone = true;
++      uint8_t reset[] = {0x60, 0x00, 0x03, 0xE6, 0x00, 0x00};
++      HalSendUpstream(hHAL, reset, sizeof(reset));
++    } else if (event_table[0].revents & POLLIN) {
+       STLOG_HAL_V("echo thread wakeup from chip...\n");
+       uint8_t buffer[300];
+       int count = 0;
+@@ -536,8 +545,11 @@ redo:
+     result = write(fid, pvBuffer, length);
+ 
+     if (result < 0) {
+-      strerror_r(errno, msg, LINUX_DBGBUFFER_SIZE);
++      const int error = errno;
++      strerror_r(error, msg, LINUX_DBGBUFFER_SIZE);
+       STLOG_HAL_W("! i2cWrite!!, errno is '%s'", msg);
++      // The chip is gone or the driver refuses this command for good.
++      if (error == ENODEV || error == EPERM || error == EINVAL) return -1;
+       usleep(4000);
+       retries++;
+     } else if (result > 0) {
+diff --git a/st21nfc/hal_wrapper.cc b/st21nfc/hal_wrapper.cc
+index c5c5628..8fb9ae7 100644
+--- a/st21nfc/hal_wrapper.cc
++++ b/st21nfc/hal_wrapper.cc
+@@ -143,7 +143,9 @@ bool hal_wrapper_open(st21nfc_dev_t* dev, nfc_stack_callback_t* p_cback,
+     return -1;  // We are doomed, stop it here, NOW !
+   }
+ 
+-  isDebuggable = property_get_int32("ro.debuggable", 0);
++  // A userdebug build does not turn the firmware's traces on: they are a stored
++  // chip setting and would bring frame contents into the log.
++  isDebuggable = false;
+   mHalHandle = *pHandle;
+ 
+   HalEventLogger::getInstance().initialize();
+@@ -558,6 +560,13 @@ void halWrapperDataCallback(uint16_t data_len, uint8_t* p_data) {
+                 }
+               }
+ 
++              if (confNeeded) {
++                // Stored chip settings stay as they are; the host's driver
++                // refuses to change them.
++                STLOG_HAL_W("%s - FW trace setting left alone", __func__);
++                confNeeded = false;
++              }
++
+               if (confNeeded) {
+                 memcpy(nciPropEnableFwDbgTraces, nciHeaderPropSetConfig, 9);
+                 memcpy(&nciPropEnableFwDbgTraces[10], &p_data[8],
+@@ -582,6 +591,8 @@ void halWrapperDataCallback(uint16_t data_len, uint8_t* p_data) {
+               } else {
+                 set_ready(1);
+               }
++            } else {
++              set_ready(1);
+             }
+           } else {
+             set_ready(1);
+@@ -974,6 +985,8 @@ static void halWrapperCallback(uint8_t event,
+         STLOG_HAL_E("%s - Timer when sending conf parameters, retry", __func__);
+         hal_wrapper_store_timeout_log();
+         HalSendDownstreamStopTimer(mHalHandle);
++        // The sender waits without a limit of its own.
++        set_ready(1);
+         p_data[0] = 0x60;
+         p_data[1] = 0x00;
+         p_data[2] = 0x03;

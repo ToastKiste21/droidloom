@@ -912,6 +912,9 @@ pub fn enter_development_cell(spec: &CellSpec) -> Result<(), DevelopmentError> {
     if let Some(policy) = &controllers.cpu_policy {
         bind_cpu_policy(spec, &root, policy)?;
     }
+    if let Err(error) = bind_nfc_features(spec, &root) {
+        eprintln!("droidloom-supervisor: Android starts without NFC: {error}");
+    }
     let identity = crate::identity::host();
     for (source, target) in crate::app_properties::prepare(&root, &spec.runtime_dir, &identity)
         .map_err(|source| io_error("prepare Android application properties", source))?
@@ -2035,6 +2038,7 @@ fn create_private_dev(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
         }
     }
     expose_v4l2_codec_devices(root);
+    expose_nfc_controller(root);
 
     let denial_target = root.join(ANDROID_DENIAL_SOCKET);
     create_mount_target(&denial_target)?;
@@ -2511,6 +2515,69 @@ fn bind_host_device_features(spec: &CellSpec, root: &Path) -> Result<(), Develop
     bind_mount(&source, &target, true)
 }
 
+/// ST's raw NCI device, where the host's driver found a chip that answers.
+const NFC_CONTROLLER: &str = "/dev/st21nfc";
+/// Android uses the controller only with this file on the host, so that loading
+/// the driver alone changes nothing in Android.
+const NFC_SWITCH: &str = "/etc/droidloom/nfc";
+/// With this file on the host Android may also act as a contactless card.
+const NFC_CARD_EMULATION: &str = "/etc/droidloom/nfc-card-emulation";
+/// Android's `nfc` user.
+const NFC_UID: u32 = 1027;
+
+/// The controller's device numbers, where the host switched NFC on for Android.
+fn nfc_controller(switch: &Path, controller: &Path) -> Option<(u32, u32)> {
+    switch
+        .exists()
+        .then(|| auxiliary_graphics_device_numbers(controller).ok())?
+}
+
+/// Gives Android's NFC HAL the host's NFC controller, for its user alone.
+fn expose_nfc_controller(root: &Path) {
+    let Some((major, minor)) = nfc_controller(Path::new(NFC_SWITCH), Path::new(NFC_CONTROLLER))
+    else {
+        return;
+    };
+    let target = root.join("dev/st21nfc");
+    if let Err(error) = make_device_node(&target, "c", major, minor, "600")
+        .and_then(|()| set_owner(&target, NFC_UID, NFC_UID))
+    {
+        let _ = fs::remove_file(&target);
+        eprintln!("droidloom-supervisor: Android gets no NFC controller: {error}");
+    }
+}
+
+/// The features Android declares with an NFC controller.
+fn nfc_features(card_emulation: bool) -> String {
+    let mut names = vec!["android.hardware.nfc", "android.hardware.nfc.any"];
+    if card_emulation {
+        names.push("android.hardware.nfc.hce");
+    }
+    let features: String = names
+        .iter()
+        .map(|name| format!("<feature name=\"{name}\" />"))
+        .collect();
+    format!("<permissions>{features}</permissions>\n")
+}
+
+/// Declares Android's NFC features once the cell has a controller, over the
+/// empty file the image has in their place. Without them Android runs no NFC
+/// process, which would otherwise wait for a chip that is not there.
+fn bind_nfc_features(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentError> {
+    let target = root.join("vendor/etc/permissions/droidloom-nfc.xml");
+    if !target.is_file() || !root.join("dev/st21nfc").exists() {
+        return Ok(());
+    }
+    let source = spec.runtime_dir.join("nfc.xml");
+    fs::write(
+        &source,
+        nfc_features(Path::new(NFC_CARD_EMULATION).exists()),
+    )
+    .map_err(|source| io_error("write Android NFC features", source))?;
+    set_mode(&source, 0o644)?;
+    bind_mount(&source, &target, true)
+}
+
 fn bind_adb_configuration(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentError> {
     let directory = spec.runtime_dir.join(crate::adb::DIRECTORY);
     let keys = directory.join(crate::adb::KEYS_FILE);
@@ -2920,6 +2987,24 @@ mod tests {
             root_servicemanager("service servicemanager x\n    user root\n"),
             None
         );
+    }
+
+    #[test]
+    fn android_gets_the_nfc_controller_only_once_switched_on() {
+        let (present, missing) = (Path::new("/dev/null"), Path::new("/dev/null/missing"));
+        assert_eq!(nfc_controller(missing, present), None);
+        assert_eq!(nfc_controller(present, present), Some((1, 3)));
+        assert_eq!(nfc_controller(present, missing), None);
+    }
+
+    #[test]
+    fn android_emulates_cards_only_where_the_host_allows_it() {
+        let reader = nfc_features(false);
+        assert!(reader.contains("\"android.hardware.nfc\""));
+        // Android's NFC process starts on this one alone.
+        assert!(reader.contains("\"android.hardware.nfc.any\""));
+        assert!(!reader.contains("hce"));
+        assert!(nfc_features(true).contains("\"android.hardware.nfc.hce\""));
     }
 
     #[test]

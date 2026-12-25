@@ -426,6 +426,10 @@ const PATCHES: &[(&str, &str)] = &[
         "android/aosp-patches/0008-vold-preserve-shared-storage-submounts.patch",
     ),
     (
+        "hardware/st/nfc",
+        "android/aosp-patches/0050-st-nfc-host-driver.patch",
+    ),
+    (
         "frameworks/base",
         "android/framework/0001-droidloom-bottom-navigation-insets.patch",
     ),
@@ -1144,6 +1148,7 @@ pub fn build_targets(
         "android/camera",
         "android/media",
         "android/authentication",
+        "android/nfc",
         "android/wifi",
         "android/lmkd-compat",
         "android/runtime",

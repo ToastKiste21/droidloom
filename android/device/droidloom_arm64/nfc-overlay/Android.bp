@@ -1,0 +1,11 @@
+// Cards the phone emulates answer only while it is unlocked.
+runtime_resource_overlay {
+    name: "DroidloomNfcOverlay",
+    vendor: true,
+    // The NFC resources come from the base image's NFC APEX.
+    sdk_version: "core_platform",
+    aaptflags: [
+        "--auto-add-overlay",
+        "-I vendor/droidloom/android/prebuilts/framework-res.apk",
+    ],
+}

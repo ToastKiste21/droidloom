@@ -1,0 +1,3 @@
+# The supervisor makes this node when Android starts. When the host's driver is
+# loaded again later, ueventd makes it anew.
+/dev/st21nfc              0600   nfc        nfc

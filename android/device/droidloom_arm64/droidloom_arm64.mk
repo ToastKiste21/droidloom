@@ -33,6 +33,18 @@ PRODUCT_BUILD_SUPER_EMPTY_IMAGE := false
 
 PRODUCT_SHIPPING_API_LEVEL := $(PLATFORM_SDK_VERSION)
 
+# NFC for a host with an ST21NFC controller. Without one the supervisor leaves
+# the features undeclared and the service has nobody to serve.
+PRODUCT_PACKAGES += \
+    android.hardware.nfc-service.st \
+    DroidloomNfcOverlay
+PRODUCT_COPY_FILES += \
+    vendor/droidloom/android/nfc/droidloom-nfc.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/droidloom-nfc.rc \
+    vendor/droidloom/android/nfc/droidloom-nfc.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/droidloom-nfc.xml \
+    vendor/droidloom/android/nfc/libnfc-hal-st.conf:$(TARGET_COPY_OUT_VENDOR)/etc/libnfc-hal-st.conf \
+    vendor/droidloom/android/nfc/libnfc-nci.conf:$(TARGET_COPY_OUT_VENDOR)/etc/libnfc-nci.conf \
+    vendor/droidloom/android/nfc/ueventd.rc:$(TARGET_COPY_OUT_VENDOR)/etc/ueventd.rc
+
 # These upstream minigbm modules carry their own Allocator V3 / Mapper V5 init
 # and VINTF fragments. Droidloom's Composer owns no physical display or card
 # node: it exports one logical display per task to the authenticated Denial

@@ -154,6 +154,21 @@ host power-supply sysfs. This lets Android schedule charging-only maintenance
 against the real power source without exposing power-supply controls or device
 links.
 
+NFC is off until the host has the file `/etc/droidloom/nfc`. With it, a host
+whose driver offers an ST21NFC controller as `/dev/st21nfc` when Android starts
+gets that one node in the cell, mode 0600 and owned by Android's `nfc`
+user, for the ST NFC HAL. The supervisor then also binds a file over the image's
+empty `/vendor/etc/permissions/droidloom-nfc.xml` that declares
+`android.hardware.nfc` and `android.hardware.nfc.any`, and
+`android.hardware.nfc.hce` where the host has
+`/etc/droidloom/nfc-card-emulation`. Without that feature the HAL also keeps the
+controller from listening as a card, which Android's stack asks for regardless.
+Without the node Android declares no NFC and runs no NFC process. Neither step
+can keep Android from starting. The node speaks NCI to the controller, so the
+host's driver has to refuse the commands that write its firmware or stored
+settings; the HAL's build never sends them. Android polls for tags only while
+its screen, which follows the host's, is on and unlocked.
+
 ## Host paths
 
 - package-owned: `/usr/lib/droidloom`, `/usr/bin/droidloom-*`, and

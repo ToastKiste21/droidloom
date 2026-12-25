@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- NFC starts off; the user turns it on. -->
+    <bool name="enable_nfc_default">false</bool>
+    <!-- "Require device unlock for NFC" exists and starts on. -->
+    <bool name="enable_secure_nfc_support">true</bool>
+    <bool name="secure_nfc_default">true</bool>
+</resources>
