@@ -9,8 +9,9 @@
 //! unless the user changed it meanwhile.
 //!
 //! The kernel wakes a poll on `actual_brightness` after every write, by
-//! anyone. A change the broker did not write goes to Android, so the apps see
-//! the level the host shows. Without a backlight Android hears there is none
+//! anyone. A change the broker did not write goes to Android once the level has
+//! settled, so the apps see the level the host shows without following every
+//! step of a fade. Without a backlight Android hears there is none
 //! and its changes stay inside it.
 
 use std::fs;
@@ -18,6 +19,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use droidloom_denial_ipc::{IpcError, SeqPacket};
 use droidloom_device_protocol::{MAX_RECORD, Message};
@@ -27,6 +29,9 @@ use crate::Bus;
 
 const BACKLIGHTS: &str = "/sys/class/backlight";
 const LOGIND: &str = "org.freedesktop.login1";
+/// A fade writes a step every few milliseconds, and each one Android hears
+/// wakes `system_server` and `SystemUI`. A level that stays this long is one.
+const SETTLED: Duration = Duration::from_millis(300);
 
 /// The backlight Denial drives too: a panel's own before a platform or
 /// firmware one, then by name.
@@ -181,8 +186,36 @@ fn send(socket: &SeqPacket, message: &Message) -> io::Result<()> {
         .map_err(io::Error::other)
 }
 
+/// The level Android has yet to hear, until it has settled.
+#[derive(Debug, Default)]
+struct Pending(Option<(u32, Instant)>);
+
+impl Pending {
+    /// A new level: the one before it is of no interest any more.
+    fn changed(&mut self, raw: u32, due: Instant) {
+        self.0 = Some((raw, due));
+    }
+
+    /// The level to tell now, if it is time.
+    fn due(&mut self, now: Instant) -> Option<u32> {
+        self.0.take_if(|(_, due)| *due <= now).map(|(raw, _)| raw)
+    }
+
+    /// What `poll` waits for at most; without a level, until something happens.
+    fn timeout(&self, now: Instant) -> libc::c_int {
+        self.0.map_or(-1, |(_, due)| {
+            // Rounded up, or the last millisecond would spin.
+            let wait = due
+                .saturating_duration_since(now)
+                .as_micros()
+                .div_ceil(1000);
+            libc::c_int::try_from(wait).unwrap_or(libc::c_int::MAX)
+        })
+    }
+}
+
 /// Polls `actual_brightness` until `stop` is readable, telling Android each
-/// change it did not ask for.
+/// level it did not ask for.
 fn watch(
     backlight: &Backlight,
     levels: &Mutex<Levels>,
@@ -190,7 +223,7 @@ fn watch(
     stop: &OwnedFd,
 ) -> io::Result<()> {
     let actual = fs::File::open(backlight.folder.join("actual_brightness"))?;
-    loop {
+    let rearm = || {
         // sysfs re-arms the poll on each read from the start.
         let mut bytes = [0u8; 16];
         // SAFETY: the buffer is writable for its length; the descriptor is open.
@@ -202,12 +235,42 @@ fn watch(
                 0,
             )
         };
+    };
+    let wake = libc::pollfd {
+        fd: actual.as_raw_fd(),
+        events: libc::POLLPRI | libc::POLLERR,
+        revents: 0,
+    };
+    follow(backlight, levels, socket, stop, wake, rearm)
+}
+
+/// The loop of [`watch`]: `wake` fires after a write, `rearm` readies it again.
+fn follow(
+    backlight: &Backlight,
+    levels: &Mutex<Levels>,
+    socket: &SeqPacket,
+    stop: &OwnedFd,
+    wake: libc::pollfd,
+    rearm: impl Fn(),
+) -> io::Result<()> {
+    let mut pending = Pending::default();
+    loop {
+        rearm();
+        let now = Instant::now();
         if let Some(raw) = backlight.raw() {
-            let tell = levels
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .observed(raw);
-            if tell {
+            // Seen at once, told later: a window that lets go meanwhile must
+            // not take the user's change back.
+            let mut levels = levels.lock().unwrap_or_else(PoisonError::into_inner);
+            // Android starts from the host's level, without a wait.
+            let first = levels.told.is_none();
+            if levels.observed(raw) {
+                pending.changed(raw, if first { now } else { now + SETTLED });
+            }
+        }
+        if let Some(raw) = pending.due(now) {
+            let told = levels.lock().unwrap_or_else(PoisonError::into_inner).told;
+            // Android asked for another level while this one settled.
+            if told == Some(raw) {
                 send(
                     socket,
                     &Message::BrightnessState {
@@ -217,19 +280,15 @@ fn watch(
             }
         }
         let mut fds = [
-            libc::pollfd {
-                fd: actual.as_raw_fd(),
-                events: libc::POLLPRI | libc::POLLERR,
-                revents: 0,
-            },
+            wake,
             libc::pollfd {
                 fd: stop.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             },
         ];
-        // SAFETY: two valid pollfds; no timeout, a change or the stop wakes it.
-        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+        // SAFETY: two valid pollfds; a change, the stop or a settled level wakes it.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, pending.timeout(Instant::now())) } < 0 {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::Interrupted {
                 continue;
@@ -403,5 +462,122 @@ mod tests {
         }
         assert_eq!(Backlight::find(&root).unwrap().name, "amdgpu_bl1");
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Runs [`follow`] on a folder as sysfs has it. `play` writes the backlight
+    /// as another program does and may answer for Android; what Android heard
+    /// comes back.
+    fn heard(name: &str, play: impl FnOnce(&dyn Fn(u32), &Mutex<Levels>)) -> Vec<f32> {
+        let folder = std::env::temp_dir().join(format!("droidloom-{name}-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("brightness"), "100").unwrap();
+        let backlight = Backlight {
+            name: "panel".into(),
+            folder: folder.clone(),
+            max: 1000,
+        };
+        let levels = Mutex::new(Levels::default());
+        let (host, android) = SeqPacket::pair().unwrap();
+        let event = || {
+            // SAFETY: eventfd takes no pointers and returns a new descriptor.
+            unsafe {
+                OwnedFd::from_raw_fd(libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK))
+            }
+        };
+        let signal = |event: &OwnedFd| {
+            let one = 1u64.to_ne_bytes();
+            // SAFETY: eight readable bytes to an open eventfd.
+            unsafe { libc::write(event.as_raw_fd(), one.as_ptr().cast(), one.len()) };
+        };
+        let (changed, stop) = (event(), event());
+        std::thread::scope(|scope| {
+            let follower = scope.spawn(|| {
+                let wake = libc::pollfd {
+                    fd: changed.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let rearm = || {
+                    let mut count = [0u8; 8];
+                    // SAFETY: eight writable bytes; the descriptor is open.
+                    unsafe { libc::read(changed.as_raw_fd(), count.as_mut_ptr().cast(), 8) };
+                };
+                follow(&backlight, &levels, &host, &stop, wake, rearm)
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            play(
+                &|raw| {
+                    // In one step, as sysfs shows it: never an empty file.
+                    let new = folder.join("new");
+                    fs::write(&new, raw.to_string()).unwrap();
+                    fs::rename(&new, folder.join("brightness")).unwrap();
+                    signal(&changed);
+                },
+                &levels,
+            );
+            std::thread::sleep(SETTLED + Duration::from_millis(200));
+            signal(&stop);
+            follower.join().unwrap().unwrap();
+        });
+        drop(host);
+        fs::remove_dir_all(&folder).unwrap();
+        let mut told = Vec::new();
+        let mut bytes = vec![0; MAX_RECORD];
+        while let Ok(record) = android.receive_record_into(&mut bytes) {
+            match Message::decode(record.bytes).unwrap() {
+                Message::BrightnessState { level } => told.push(level),
+                other => panic!("{other:?}"),
+            }
+        }
+        told
+    }
+
+    #[test]
+    fn a_fade_is_told_once_with_its_end() {
+        let told = heard("fade", |write, _| {
+            for step in 1..=40 {
+                write(100 + step * 10);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        // The level Android starts with, then the one the fade ends at.
+        assert_eq!(told, [0.1, 0.5]);
+    }
+
+    #[test]
+    fn what_android_asks_for_while_a_level_settles_replaces_it() {
+        let told = heard("replaced", |write, levels| {
+            write(300);
+            std::thread::sleep(Duration::from_millis(50));
+            let raw = levels.lock().unwrap().set(300, 700, false).unwrap();
+            write(raw);
+        });
+        assert_eq!(told, [0.1]);
+    }
+
+    #[test]
+    fn a_window_that_lets_go_while_a_level_settles_leaves_it() {
+        let told = heard("release", |write, levels| {
+            let raw = levels.lock().unwrap().set(100, 900, true).unwrap();
+            write(raw);
+            std::thread::sleep(Duration::from_millis(50));
+            write(300);
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(levels.lock().unwrap().release(300), None);
+        });
+        assert_eq!(told, [0.1, 0.3]);
+    }
+
+    #[test]
+    fn nothing_pending_waits_for_the_next_change() {
+        let now = Instant::now();
+        let mut pending = Pending::default();
+        assert_eq!(pending.timeout(now), -1);
+        pending.changed(5, now + SETTLED);
+        assert_eq!(pending.timeout(now), 300);
+        assert_eq!(pending.due(now), None);
+        assert_eq!(pending.timeout(now + Duration::from_micros(299_500)), 1);
+        assert_eq!(pending.due(now + SETTLED), Some(5));
+        assert_eq!(pending.timeout(now + SETTLED), -1);
     }
 }

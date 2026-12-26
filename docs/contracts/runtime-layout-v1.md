@@ -403,7 +403,8 @@ Brightness: the broker drives the backlight Denial does (a panel's own
 before a platform or firmware one), writing sysfs when the user may and
 otherwise logind's `SetBrightness` on the user's display session; it never
 writes 0. It sends the backlight's level when SystemUI connects and after
-each write it did not make (the kernel wakes a poll on `actual_brightness`);
+writes it did not make (the kernel wakes a poll on `actual_brightness`), once
+the level has stayed for 300 ms, so a fade is one record with its last level;
 SystemUI makes it Android's brightness setting. While Android's display is
 on, SystemUI sends Android's setting when an app changes it, and the level a
 window asks for while it shows (`screenBrightness`, as video players set it).
