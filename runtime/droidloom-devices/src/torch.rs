@@ -13,7 +13,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use droidloom_denial_ipc::{IpcError, SeqPacket};
 use droidloom_device_protocol::{MAX_RECORD, Message};
@@ -24,17 +24,21 @@ use crate::Bus;
 const LEDS: &str = "/sys/class/leds";
 const LOGIND: &str = "org.freedesktop.login1";
 
-/// The LEDs an app lit through this broker, for [`put_out`].
+/// The LEDs an app lit through this broker and that are not known to be out,
+/// for [`put_out`].
 static LIT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 struct Led {
-    name: String,
     folder: PathBuf,
     max: u32,
 }
 
 fn read_u32(path: &Path) -> Option<u32> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+fn lit() -> MutexGuard<'static, Vec<PathBuf>> {
+    LIT.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Whether `name` is a flash light, as Denial decides it: an LED that can
@@ -60,10 +64,10 @@ fn find(root: &Path) -> Vec<Led> {
             let folder = entry.path();
             let name = entry.file_name().into_string().ok()?;
             let max = read_u32(&folder.join("max_brightness")).filter(|max| *max > 0)?;
-            is_flash(&name, &folder).then_some(Led { name, folder, max })
+            is_flash(&name, &folder).then_some(Led { folder, max })
         })
         .collect();
-    leds.sort_by(|left, right| left.name.cmp(&right.name));
+    leds.sort_by(|left, right| left.folder.cmp(&right.folder));
     leds
 }
 
@@ -80,8 +84,12 @@ fn light(leds: &[Led]) -> (u32, u32) {
     (max, max.div_ceil(2))
 }
 
-fn write(led: &Led, raw: u32, bus: &Bus) -> Result<(), String> {
-    let path = led.folder.join("brightness");
+fn write(folder: &Path, raw: u32, bus: &Bus) -> Result<(), String> {
+    let name = folder
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let path = folder.join("brightness");
     // Written, not created: a device that is gone stays gone.
     let direct = fs::OpenOptions::new()
         .write(true)
@@ -90,7 +98,7 @@ fn write(led: &Led, raw: u32, bus: &Bus) -> Result<(), String> {
     match direct {
         Ok(()) => return Ok(()),
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
-        Err(error) => return Err(format!("{}: {error}", led.name)),
+        Err(error) => return Err(format!("{name}: {error}")),
     }
     bus.call(|bus| {
         let user: OwnedObjectPath = bus
@@ -112,45 +120,59 @@ fn write(led: &Led, raw: u32, bus: &Bus) -> Result<(), String> {
             user.as_str(),
             Some("org.freedesktop.login1.Session"),
             "SetBrightness",
-            &("leds", led.name.as_str(), raw),
+            &("leds", name, raw),
         )
         .map(|_| ())
     })
-    .map_err(|error| format!("logind SetBrightness on {} failed: {error}", led.name))
+    .map_err(|error| format!("logind SetBrightness on {name} failed: {error}"))
 }
 
 /// Lights every LED at `level` of the brightest one's `max`, or puts them out.
+/// Lit is done when one burns, out when none does.
 fn set(leds: &[Led], level: u32, bus: &Bus) -> bool {
     let (max, _) = light(leds);
     if max == 0 {
         return false;
     }
-    let mut done = false;
+    let mut written = 0;
     for led in leds {
         let raw = if level == 0 {
             0
         } else {
             scaled(level.min(max), max, led.max)
         };
-        // Noted before it burns.
-        let mut lit = LIT.lock().unwrap_or_else(PoisonError::into_inner);
-        lit.retain(|folder| *folder != led.folder);
+        // Noted before it burns, forgotten once it is out.
         if raw != 0 {
-            lit.push(led.folder.clone());
+            let mut lit = lit();
+            if !lit.contains(&led.folder) {
+                lit.push(led.folder.clone());
+            }
         }
-        drop(lit);
-        match write(led, raw, bus) {
-            Ok(()) => done = true,
+        match write(&led.folder, raw, bus) {
+            Ok(()) => {
+                written += 1;
+                if raw == 0 {
+                    lit().retain(|folder| *folder != led.folder);
+                }
+            }
             Err(error) => eprintln!("droidloom-devices: flash light: {error}"),
         }
     }
-    done
+    if level == 0 {
+        written == leds.len()
+    } else {
+        written > 0
+    }
 }
 
-/// Puts out what Android left burning; for a broker that is stopping.
+/// Puts out what Android left burning; for a broker that is stopping. The bus
+/// connection is its own: another thread may be waiting on the shared one.
 pub fn put_out() {
-    for folder in LIT.lock().unwrap_or_else(PoisonError::into_inner).drain(..) {
-        let _ = fs::write(folder.join("brightness"), "0");
+    let bus = Bus(Mutex::new(None));
+    for folder in lit().drain(..) {
+        if let Err(error) = write(&folder, 0, &bus) {
+            eprintln!("droidloom-devices: flash light left on: {error}");
+        }
     }
 }
 
@@ -158,13 +180,23 @@ pub fn put_out() {
 struct Burning<'a> {
     leds: Vec<Led>,
     bus: &'a Bus,
+    /// It may burn: Android lit it, and it is not known to be out.
     lit: bool,
+}
+
+impl Burning<'_> {
+    fn set(&mut self, level: u32) -> bool {
+        let done = set(&self.leds, level, self.bus);
+        // A light that failed may burn all the same: logind can answer late.
+        self.lit = level != 0 || (self.lit && !done);
+        done
+    }
 }
 
 impl Drop for Burning<'_> {
     fn drop(&mut self) {
         if self.lit {
-            set(&self.leds, 0, self.bus);
+            self.set(0);
         }
     }
 }
@@ -186,8 +218,7 @@ pub fn serve(socket: &SeqPacket, first: Message, bus: &Bus) -> io::Result<()> {
                 Message::TorchLight { max, usual }
             }
             Message::TorchSet { level } => {
-                let done = set(&burning.leds, level, bus);
-                burning.lit = done && level != 0;
+                let done = burning.set(level);
                 Message::TorchDone { done }
             }
             _ => return Err(io::Error::other("record for another endpoint")),
@@ -242,7 +273,10 @@ mod tests {
         led(&root, "blue:hci0-power", 255, &[]);
         led(&root, "led:torch_0", 100, &[]);
         led(&root, "white:flash-dead", 0, &["flash_strobe"]);
-        let names: Vec<String> = find(&root).into_iter().map(|led| led.name).collect();
+        let names: Vec<String> = find(&root)
+            .into_iter()
+            .map(|led| led.folder.file_name().unwrap().to_str().unwrap().to_owned())
+            .collect();
         assert_eq!(names, ["led:torch_0", "white:flash"]);
         fs::remove_dir_all(root).unwrap();
     }
@@ -270,14 +304,40 @@ mod tests {
             bus: &bus,
             lit: false,
         };
-        assert!(set(&burning.leds, 4, &bus));
-        burning.lit = true;
+        assert!(burning.set(4));
         assert_eq!(level(&root, "white:flash"), 4);
         // More than it can: the kernel's limit.
-        assert!(set(&burning.leds, 99, &bus));
+        assert!(burning.set(99));
         assert_eq!(level(&root, "white:flash"), 7);
         drop(burning);
         assert_eq!(level(&root, "white:flash"), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_light_that_did_not_go_out_is_tried_again() {
+        let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+        let root = root("again");
+        led(&root, "white:flash", 7, &["flash_strobe"]);
+        let bus = Bus(Mutex::new(None));
+        let mut burning = Burning {
+            leds: find(&root),
+            bus: &bus,
+            lit: false,
+        };
+        assert!(burning.set(4));
+        // A folder in place of the file: no write gets through.
+        let file = root.join("white:flash/brightness");
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert!(!burning.set(0));
+        assert!(burning.lit);
+        assert_eq!(lit().len(), 1);
+        fs::remove_dir(&file).unwrap();
+        fs::write(&file, "4").unwrap();
+        drop(burning);
+        assert_eq!(level(&root, "white:flash"), 0);
+        assert!(lit().is_empty());
         fs::remove_dir_all(root).unwrap();
     }
 
