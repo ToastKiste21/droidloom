@@ -22,7 +22,15 @@ fn droidloom_network_survives_host_offline_at_boot() {
             .args(["-Xlint:all", "-Werror", "-d"])
             .arg(temp.path())
             .arg(systemui.join("src/com/android/systemui/wifi/DroidloomNetwork.java"))
+            .arg(systemui.join("src/com/android/systemui/wifi/TagNetwork.java"))
+            .arg(systemui.join("tests/wifi/TagNetworkTest.java"))
             .arg(systemui.join("tests/wifi/DroidloomNetworkTest.java")),
+    );
+    checked(
+        Command::new("timeout")
+            .args(["10s", "java", "-cp"])
+            .arg(temp.path())
+            .arg("com.android.systemui.wifi.TagNetworkTest"),
     );
     checked(
         Command::new("timeout")

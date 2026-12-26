@@ -128,6 +128,14 @@ public final class DroidloomNetwork {
         return pause;
     }
 
+    /** Goes back to "Droidloom" at once, after Android tried another network. */
+    public void rejoin() {
+        Saved saved = wifi.find();
+        if (saved == null || !wifi.enabled() || !saved.autojoin) return;
+        wifi.log("back to network Droidloom");
+        wifi.join(saved.id);
+    }
+
     /** The joined connection was accepted unvalidated, always. */
     public void accepted() {
         preferences.set(ACCEPTED, true);

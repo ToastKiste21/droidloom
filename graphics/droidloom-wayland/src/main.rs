@@ -37,6 +37,7 @@ mod text_input;
 mod title_bar;
 mod titles;
 mod widgets;
+mod wifi;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::env;
@@ -4460,10 +4461,12 @@ fn run() -> Result<(), PresenterError> {
     );
     let media = media::Bridge::start(socket_path.with_file_name("media.sock"));
     let push = push::Bridge::start(socket_path.with_file_name("push.sock"));
+    let wifi = wifi::start(&socket_path.with_file_name("wifi.sock"));
     droidloom_cpu_placement::current(droidloom_cpu_placement::Role::Graphics);
     let _notifications = notifications?;
     let _media = media?;
     let _push = push?;
+    wifi?;
 
     let render_file = OpenOptions::new()
         .read(true)

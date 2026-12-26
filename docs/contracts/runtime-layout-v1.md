@@ -761,7 +761,11 @@ JSON, whole player records up to 1 MiB with artwork only when metadata
 changed, and removals by player ID. The presenter answers with commands by
 player ID and drops every player when the connection ends. Web links for the
 host's browser use host channel 7, `%t/droidloom/links.sock`: one connection from
-SystemUI per link, UTF-8 until its end, `http` and `https` only. Push ABI 1
+SystemUI per link, UTF-8 until its end, `http` and `https` only. A network the
+user joins from an NFC tag uses host channel 10, `%t/droidloom/wifi.sock`: one
+connection from SystemUI per network, a JSON object with `name` and, unless it
+is open, `password` until its end. The presenter joins it over NetworkManager
+and says on the desktop what became of it; it never logs either. Push ABI 1
 binds SystemUI and presenter over host channel 8, `%t/droidloom/push.sock`
 bound at `/dev/socket/droidloom-framework-host/push`: big-endian u32-framed
 JSON up to 64 KiB. SystemUI is the Android UnifiedPush distributor (its

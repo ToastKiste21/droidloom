@@ -32,6 +32,7 @@ public final class WifiProvisioning {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable check = this::check;
     private DroidloomNetwork network;
+    private TagNetworks tags;
     private BroadcastReceiver unlocked;
     private BroadcastReceiver changed;
     private ConnectivityManager.NetworkCallback joined;
@@ -77,8 +78,10 @@ public final class WifiProvisioning {
                 preferences.edit().putBoolean(key, value).apply();
             }
         });
+        tags = new TagNetworks(context, main, network::rejoin);
         changed = new BroadcastReceiver() {
             @Override public void onReceive(Context context, Intent intent) {
+                tags.check();
                 check();
             }
         };
@@ -86,6 +89,7 @@ public final class WifiProvisioning {
         filter.addAction(WifiManager.WIFI_STATE_CHANGED_ACTION);
         // Registered before the first check, so a store read after it is seen.
         context.registerReceiver(changed, filter, null, main, Context.RECEIVER_NOT_EXPORTED);
+        tags.check();
         check();
     }
 
