@@ -38,14 +38,18 @@ import static com.android.server.policy.WindowManagerPolicy.WindowManagerFuncs.L
 
 import android.app.AppOpsManager;
 import android.content.Context;
+import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.content.res.Configuration;
+import android.database.ContentObserver;
 import android.media.session.MediaSessionLegacyHelper;
 import android.os.Binder;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
+import android.os.LocaleList;
 import android.os.Looper;
 import android.os.Message;
 import android.os.PowerManager;
@@ -63,6 +67,7 @@ import android.view.KeyboardShortcutGroup;
 import android.view.WindowManager;
 import android.view.WindowManagerGlobal;
 
+import com.android.internal.app.LocalePicker;
 import com.android.internal.policy.IKeyguardDismissCallback;
 import com.android.internal.policy.IShortcutService;
 import com.android.server.LocalServices;
@@ -475,7 +480,67 @@ public final class DroidloomWindowManagerPolicy implements WindowManagerPolicy {
         mKeyguard.bindService(mContext, mHandler);
     }
     @Override public void onSystemUiStarted() { bindKeyguard(); }
+    /**
+     * The desktop set the phone up, and Android's own wizard has no window here
+     * to finish in. Until something says it is set up, Android closes its
+     * Settings at once and takes the wizard for the home app. This runs before
+     * the first home app starts, and only while Android was never set up.
+     */
+    private void finishSetup() {
+        try {
+            if (Settings.Global.getInt(mContext.getContentResolver(),
+                    Settings.Global.DEVICE_PROVISIONED, 0) != 0) return;
+            PackageManager packages = mContext.getPackageManager();
+            Intent wizard = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_SETUP_WIZARD);
+            for (ResolveInfo found : packages.queryIntentActivitiesAsUser(wizard,
+                    PackageManager.MATCH_SYSTEM_ONLY | PackageManager.MATCH_DIRECT_BOOT_AWARE
+                            | PackageManager.MATCH_DIRECT_BOOT_UNAWARE, UserHandle.USER_SYSTEM)) {
+                packages.setApplicationEnabledSetting(found.activityInfo.packageName,
+                        PackageManager.COMPONENT_ENABLED_STATE_DISABLED, PackageManager.DONT_KILL_APP);
+            }
+            Settings.Secure.putIntForUser(mContext.getContentResolver(),
+                    Settings.Secure.USER_SETUP_COMPLETE, 1, UserHandle.USER_SYSTEM);
+            Settings.Global.putInt(mContext.getContentResolver(),
+                    Settings.Global.DEVICE_PROVISIONED, 1);
+            Slog.i("DroidloomPolicy", "Android is set up; its wizard is off");
+        } catch (RuntimeException error) {
+            // Android still starts; the next start tries again.
+            Slog.e("DroidloomPolicy", "Android could not be marked as set up", error);
+        }
+    }
+
+    /** The host's language, a BCP 47 tag droidloomd keeps here, and the one last taken over. */
+    private static final String HOST_LANGUAGE = "droidloom_host_language";
+    private static final String TAKEN_LANGUAGE = "droidloom_host_language_taken";
+
+    private void followHostLanguage() {
+        mContext.getContentResolver().registerContentObserver(
+                Settings.Global.getUriFor(HOST_LANGUAGE), false, new ContentObserver(mHandler) {
+                    @Override public void onChange(boolean self) { takeHostLanguage(); }
+                });
+        // One that came before this listened.
+        mHandler.post(this::takeHostLanguage);
+    }
+
+    /** Only when it is another one: a language picked in Android stays until then. */
+    private void takeHostLanguage() {
+        try {
+            String tag = Settings.Global.getString(mContext.getContentResolver(), HOST_LANGUAGE);
+            if (tag == null || tag.equals(Settings.Global.getString(
+                    mContext.getContentResolver(), TAKEN_LANGUAGE))) return;
+            LocaleList language = LocaleList.forLanguageTags(tag);
+            if (language.isEmpty() || language.get(0).getLanguage().isEmpty()) return;
+            LocalePicker.updateLocales(language);
+            Settings.Global.putString(mContext.getContentResolver(), TAKEN_LANGUAGE, tag);
+            Slog.i("DroidloomPolicy", "Android speaks the host's language, " + tag);
+        } catch (RuntimeException error) {
+            Slog.e("DroidloomPolicy", "The host's language was not taken over", error);
+        }
+    }
+
     @Override public void systemReady() {
+        finishSetup();
+        followHostLanguage();
         DroidloomHostChannels.start(mContext, mHandler);
         mKeyguard.onSystemReady();
         if (command(SYSTEM_READY, 0, 0, false) == NOTIFY_BOOT_COMPLETED) {

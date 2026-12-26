@@ -7,6 +7,11 @@
 //! `/etc/localtime` changes (`timedatectl set-timezone`, a new link). Android's
 //! automatic time zone stays on, so its Settings show the zone without
 //! offering another; the property persists across Android's own restarts.
+//!
+//! Android's language follows the host's `/etc/locale.conf` the same way. It is
+//! left in a setting of Android's, and Droidloom's policy in `system_server`
+//! takes it over when it changes: a language picked in Android stays until the
+//! host's is another one.
 
 use std::ffi::CString;
 use std::fs;
@@ -25,8 +30,11 @@ const RETRY: Duration = Duration::from_secs(2);
 const LOCALTIME: &str = "/etc/localtime";
 /// Debian's older record of the zone, for a `/etc/localtime` that is a copy.
 const TIMEZONE: &str = "/etc/timezone";
+const LOCALE: &str = "/etc/locale.conf";
+/// Android's global setting with the host's language, as a BCP 47 tag.
+const HOST_LANGUAGE: &str = "droidloom_host_language";
 
-/// Keeps Android's time zone on the host's until dropped.
+/// Keeps Android's time zone and language on the host's until dropped.
 pub(super) struct TimeZoneWatch {
     stop: OwnedFd,
     thread: Option<JoinHandle<()>>,
@@ -79,39 +87,70 @@ pub(super) fn start(spec: &CellSpec) -> Option<TimeZoneWatch> {
 }
 
 fn run(spec: &CellSpec, inotify: &OwnedFd, stop: &OwnedFd) {
-    // The zone Android has from us, and its init: a new cell starts over.
-    let mut applied: Option<(u32, String)> = None;
-    let mut last_error = String::new();
+    let mut zone = Follower::new("time zone", host_zone, set);
+    let mut language = Follower::new("language", host_language, set_language);
     loop {
-        let wanted = host_zone();
-        let mut pending = false;
-        if let Some(zone) = wanted {
-            match android_init_pid(spec) {
-                Ok(Some(pid)) if applied.as_ref() != Some(&(pid, zone.clone())) => {
-                    match set(pid, &zone) {
-                        Ok(()) => {
-                            eprintln!("Android's time zone is the host's, {zone}");
-                            applied = Some((pid, zone));
-                            last_error.clear();
-                        }
-                        Err(error) => {
-                            // Until Android's framework answers, every try fails alike.
-                            let error = error.to_string();
-                            if error != last_error {
-                                eprintln!("Android's time zone not set yet: {error}");
-                                last_error = error;
-                            }
-                            pending = true;
-                        }
-                    }
-                }
-                Ok(Some(_)) => {}
-                Ok(None) | Err(_) => pending = true,
-            }
-        }
+        // Both, whatever the first one says.
+        let pending = zone.follow(spec) | language.follow(spec);
         match wait(inotify, stop, pending.then_some(RETRY)) {
             Wake::Stop => return,
             Wake::Changed | Wake::Timeout => {}
+        }
+    }
+}
+
+/// One thing Android has from the host.
+struct Follower {
+    name: &'static str,
+    wanted: fn() -> Option<String>,
+    set: fn(u32, &str) -> Result<(), ControlError>,
+    /// What Android has from us, and its init: a new cell starts over.
+    applied: Option<(u32, String)>,
+    last_error: String,
+}
+
+impl Follower {
+    fn new(
+        name: &'static str,
+        wanted: fn() -> Option<String>,
+        set: fn(u32, &str) -> Result<(), ControlError>,
+    ) -> Self {
+        Self {
+            name,
+            wanted,
+            set,
+            applied: None,
+            last_error: String::new(),
+        }
+    }
+
+    /// Hands it over when it is new; true while that must be tried again.
+    fn follow(&mut self, spec: &CellSpec) -> bool {
+        let Some(wanted) = (self.wanted)() else {
+            return false;
+        };
+        let Ok(Some(pid)) = android_init_pid(spec) else {
+            return true;
+        };
+        if self.applied.as_ref() == Some(&(pid, wanted.clone())) {
+            return false;
+        }
+        match (self.set)(pid, &wanted) {
+            Ok(()) => {
+                eprintln!("Android's {} is the host's, {wanted}", self.name);
+                self.applied = Some((pid, wanted));
+                self.last_error.clear();
+                false
+            }
+            Err(error) => {
+                // Until Android's framework answers, every try fails alike.
+                let error = error.to_string();
+                if error != self.last_error {
+                    eprintln!("Android's {} not set yet: {error}", self.name);
+                    self.last_error = error;
+                }
+                true
+            }
         }
     }
 }
@@ -122,7 +161,7 @@ enum Wake {
     Timeout,
 }
 
-/// Waits for `stop`, a change to the host's zone files, or `timeout`.
+/// Waits for `stop`, a change to the host's zone or locale files, or `timeout`.
 fn wait(inotify: &OwnedFd, stop: &OwnedFd, timeout: Option<Duration>) -> Wake {
     let mut fds = [
         libc::pollfd {
@@ -162,7 +201,7 @@ fn wait(inotify: &OwnedFd, stop: &OwnedFd, timeout: Option<Duration>) -> Wake {
     }
 }
 
-/// Drains the inotify queue; true when a zone file was among the changes.
+/// Drains the inotify queue; true when one of the files was among the changes.
 fn read_changes(inotify: &OwnedFd) -> bool {
     let mut buffer = [0_u8; 4096];
     let mut changed = false;
@@ -190,7 +229,7 @@ fn read_changes(inotify: &OwnedFd) -> bool {
             let name_len = event.len as usize;
             let name = &buffer[offset + header..(offset + header + name_len).min(read)];
             let name = name.split(|byte| *byte == 0).next().unwrap_or_default();
-            changed |= name == b"localtime" || name == b"timezone";
+            changed |= matches!(name, b"localtime" | b"timezone" | b"locale.conf");
             offset += header + name_len;
         }
     }
@@ -250,6 +289,72 @@ fn set(pid: u32, zone: &str) -> Result<(), ControlError> {
     }
 }
 
+/// The language of the host's messages, None where it has none of its own.
+fn host_language() -> Option<String> {
+    language_in(&fs::read_to_string(LOCALE).ok()?)
+}
+
+fn language_in(conf: &str) -> Option<String> {
+    let value = |name: &str| {
+        conf.lines()
+            .filter_map(|line| line.trim().strip_prefix(name)?.strip_prefix('='))
+            .map(|value| value.trim_matches(['"', '\'']))
+            .rfind(|value| !value.is_empty())
+    };
+    language_tag(value("LC_MESSAGES").or_else(|| value("LANG"))?)
+}
+
+/// `de_DE.UTF-8` is de-DE, and `sr_RS@latin` sr-Latn-RS. C and POSIX are no
+/// language.
+fn language_tag(locale: &str) -> Option<String> {
+    let (locale, modifier) = locale.split_once('@').unwrap_or((locale, ""));
+    let locale = locale.split('.').next()?;
+    let (language, region) = match locale.split_once('_') {
+        Some((language, region)) => (language, Some(region)),
+        None => (locale, None),
+    };
+    let letters = |text: &str| text.bytes().all(|byte| byte.is_ascii_alphabetic());
+    if !(2..=3).contains(&language.len()) || !letters(language) {
+        return None;
+    }
+    let mut tag = language.to_ascii_lowercase();
+    match modifier {
+        "latin" => tag.push_str("-Latn"),
+        "cyrillic" => tag.push_str("-Cyrl"),
+        _ => {}
+    }
+    if let Some(region) = region {
+        let code = region.len() == 2 && letters(region)
+            || region.len() == 3 && region.bytes().all(|byte| byte.is_ascii_digit());
+        if !code {
+            return None;
+        }
+        tag.push('-');
+        tag.push_str(&region.to_ascii_uppercase());
+    }
+    Some(tag)
+}
+
+fn set_language(pid: u32, tag: &str) -> Result<(), ControlError> {
+    let settings = ["/system/bin/cmd", "settings"];
+    cell_command(
+        pid,
+        &[&settings[..], &["put", "global", HOST_LANGUAGE, tag]].concat(),
+    )?;
+    let now = cell_command(
+        pid,
+        &[&settings[..], &["get", "global", HOST_LANGUAGE]].concat(),
+    )?;
+    if now.lines().any(|line| line.trim() == tag) {
+        Ok(())
+    } else {
+        Err(ControlError::Invalid(format!(
+            "Android did not keep the language: {}",
+            now.trim()
+        )))
+    }
+}
+
 fn cell_command(pid: u32, args: &[&str]) -> Result<String, ControlError> {
     let mut command = droidloom_cpu_placement::command("timeout");
     command
@@ -273,7 +378,7 @@ fn owned(fd: i32) -> io::Result<OwnedFd> {
 
 #[cfg(test)]
 mod tests {
-    use super::{valid, zone_from_link};
+    use super::{language_in, language_tag, valid, zone_from_link};
     use std::path::Path;
 
     #[test]
@@ -298,6 +403,45 @@ mod tests {
         );
         assert_eq!(zone("/usr/share/zoneinfo/"), None);
         assert_eq!(zone("/etc/somewhere/else"), None);
+    }
+
+    #[test]
+    fn the_language_is_that_of_the_messages() {
+        let of = |conf: &str| language_in(conf);
+        assert_eq!(of("LANG=de_DE.UTF-8\n").as_deref(), Some("de-DE"));
+        assert_eq!(
+            of("LANG=en_US.UTF-8\nLC_MESSAGES=\"fr_FR.UTF-8\"\n").as_deref(),
+            Some("fr-FR")
+        );
+        assert_eq!(of("LC_MESSAGES=\nLANG='pt_BR'\n").as_deref(), Some("pt-BR"));
+        for none in [
+            "",
+            "LANG=C.UTF-8\n",
+            "LANG=POSIX\n",
+            "LC_TIME=de_DE.UTF-8\n",
+        ] {
+            assert_eq!(of(none), None, "{none}");
+        }
+    }
+
+    #[test]
+    fn only_language_tags_reach_android() {
+        assert_eq!(language_tag("sr_RS@latin").as_deref(), Some("sr-Latn-RS"));
+        assert_eq!(language_tag("de_AT@euro").as_deref(), Some("de-AT"));
+        assert_eq!(language_tag("es_419.UTF-8").as_deref(), Some("es-419"));
+        assert_eq!(language_tag("eo").as_deref(), Some("eo"));
+        for bad in [
+            "",
+            "C",
+            "d",
+            "de_",
+            "de_DE; reboot",
+            "de DE",
+            "../de",
+            "de_Germany",
+        ] {
+            assert_eq!(language_tag(bad), None, "{bad}");
+        }
     }
 
     #[test]
