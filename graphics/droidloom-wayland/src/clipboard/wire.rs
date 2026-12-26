@@ -8,6 +8,9 @@ use std::{
 use tempfile::NamedTempFile;
 
 pub const ABI: u32 = 1;
+/// Announced in the host's hello: descriptions may carry `sensitive`. Android
+/// sends that field to no host that does not name it.
+pub const SENSITIVE: &str = "sensitive";
 pub const MAX_TEXT: usize = 1024 * 1024;
 pub const MAX_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_FILES: usize = 64;
@@ -30,6 +33,9 @@ pub struct Description {
     pub html: Option<String>,
     #[serde(default)]
     pub blobs: Vec<Blob>,
+    /// The Android app marked the content as confidential, such as a password.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sensitive: bool,
 }
 impl Description {
     pub fn validate(&self) -> io::Result<()> {
@@ -71,11 +77,23 @@ pub struct Clip {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Message {
-    Hello { abi: u32 },
-    Sync { revision: u64 },
-    Begin { clip: Description },
-    End { id: String },
-    Ack { id: String },
+    Hello {
+        abi: u32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        features: Vec<String>,
+    },
+    Sync {
+        revision: u64,
+    },
+    Begin {
+        clip: Description,
+    },
+    End {
+        id: String,
+    },
+    Ack {
+        id: String,
+    },
 }
 pub enum Received {
     Message(Message),
@@ -245,6 +263,7 @@ mod tests {
                     name: "test.png".into(),
                     size: data.len() as u64,
                 }],
+                sensitive: true,
             },
             files: vec![Arc::new(f)],
         };
@@ -259,6 +278,19 @@ mod tests {
                 break;
             }
         }
+    }
+    #[test]
+    fn records_without_the_sensitive_field_stay_valid() {
+        let old =
+            r#"{"type":"begin","clip":{"id":"a-1","base":0,"text":"x","html":null,"blobs":[]}}"#;
+        let Message::Begin { clip } = serde_json::from_str(old).unwrap() else {
+            panic!("begin");
+        };
+        assert!(!clip.sensitive);
+        // Nothing new goes to an Android that does not know the field either.
+        assert!(!serde_json::to_string(&clip).unwrap().contains("sensitive"));
+        let hello = serde_json::from_str::<Message>(r#"{"type":"hello","abi":1}"#).unwrap();
+        assert!(matches!(hello, Message::Hello { abi: ABI, features } if features.is_empty()));
     }
     #[test]
     fn partial_and_oversized_payloads_fail_without_publishing() {

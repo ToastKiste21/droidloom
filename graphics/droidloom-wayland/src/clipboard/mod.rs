@@ -29,6 +29,8 @@ const MARKER: &str = "application/x-droidloom-clipboard-";
 const TEXT: &str = "text/plain;charset=utf-8";
 const URI: &str = "text/uri-list";
 const GNOME: &str = "x-special/gnome-copied-files";
+/// Clipboard histories leave out an offer whose value for it is "secret".
+const PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
 #[derive(Clone)]
 enum Outbound {
     Clip(Arc<Clip>),
@@ -366,7 +368,7 @@ impl Clipboard {
                 let mut hello = false;
                 loop {
                     match reader.read(&mut input) {
-                        Ok(Some(Received::Message(Message::Hello { abi: wire::ABI })))
+                        Ok(Some(Received::Message(Message::Hello { abi: wire::ABI, .. })))
                             if !hello =>
                         {
                             hello = true
@@ -382,8 +384,11 @@ impl Clipboard {
             let pending = mailbox.clone();
             let close = socket.try_clone().unwrap();
             spawn_background("dl-clip-write", move || {
-                let mut result =
-                    wire::send_message(&mut output, &Message::Hello { abi: wire::ABI });
+                let hello = Message::Hello {
+                    abi: wire::ABI,
+                    features: vec![wire::SENSITIVE.into()],
+                };
+                let mut result = wire::send_message(&mut output, &hello);
                 while result.is_ok() {
                     let mut state = pending.value.lock().unwrap();
                     while state.0.is_none() && !state.1 {
@@ -707,6 +712,9 @@ pub fn mimes(c: &Clip) -> Vec<String> {
             v.push(c.description.blobs[0].mime.clone());
         }
     }
+    if c.description.sensitive {
+        v.push(PASSWORD_HINT.into());
+    }
     v
 }
 fn write_offer(c: &Clip, mime: &str, fd: OwnedFd) -> io::Result<()> {
@@ -733,6 +741,8 @@ fn write_offer(c: &Clip, mime: &str, fd: OwnedFd) -> io::Result<()> {
             format!("{}\r\n", urls.join("\r\n"))
         };
         Box::new(io::Cursor::new(text.into_bytes()))
+    } else if mime == PASSWORD_HINT && c.description.sensitive {
+        Box::new(io::Cursor::new(b"secret".to_vec()))
     } else if mime.starts_with(MARKER) {
         Box::new(io::Cursor::new(c.description.id.as_bytes().to_vec()))
     } else if mime.starts_with("image/")
@@ -865,6 +875,32 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn a_password_from_android_is_offered_as_secret_and_still_pastes() {
+        let read = |clip: &Clip, mime: &str| {
+            let (mut input, output) = pipe().unwrap();
+            write_offer(clip, mime, output.into()).ok()?;
+            let mut text = String::new();
+            input.read_to_string(&mut text).unwrap();
+            Some(text)
+        };
+        let mut clip = Clip {
+            description: Description {
+                id: "test-1".into(),
+                text: Some("hunter2".into()),
+                sensitive: true,
+                ..Default::default()
+            },
+            files: vec![],
+        };
+        assert!(mimes(&clip).contains(&PASSWORD_HINT.to_owned()));
+        assert_eq!(read(&clip, PASSWORD_HINT).as_deref(), Some("secret"));
+        assert_eq!(read(&clip, TEXT).as_deref(), Some("hunter2"));
+        clip.description.sensitive = false;
+        assert!(!mimes(&clip).contains(&PASSWORD_HINT.to_owned()));
+        assert_eq!(read(&clip, PASSWORD_HINT), None);
+        assert_eq!(read(&clip, TEXT).as_deref(), Some("hunter2"));
     }
     #[test]
     fn replacing_queued_clipboard_work_keeps_only_latest() {

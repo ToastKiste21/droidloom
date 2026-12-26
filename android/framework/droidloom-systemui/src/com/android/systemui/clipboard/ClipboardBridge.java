@@ -42,6 +42,8 @@ public final class ClipboardBridge implements AutoCloseable {
     private volatile String imported;
     private String lastObserved;
     private volatile long imports,exports;
+    // The host's hello named it: descriptions to it may carry `sensitive`.
+    private volatile boolean hostKnowsSensitive;
 
     public ClipboardBridge(Context context){
         this.context=context;
@@ -83,6 +85,8 @@ public final class ClipboardBridge implements AutoCloseable {
                 message(out,new JSONObject().put("type","hello").put("abi",ABI));
                 JSONObject hello=json(readFrame(in));
                 if(!"hello".equals(hello.getString("type"))||hello.getInt("abi")!=ABI)throw new IOException("Clipboard ABI mismatch");
+                JSONArray features=hello.optJSONArray("features");
+                hostKnowsSensitive=features!=null&&features.toString().contains("\"sensitive\"");
                 synchronized(monitor){controls.clear();changed=false;socket=client;}
                 Thread writer=new Thread(()->writeLoop(client,out),"droidloom-clipboard-writer");writer.start();
                 try{readLoop(client,in);}finally{close(client);synchronized(monitor){if(socket==client)socket=null;monitor.notifyAll();}writer.join(5000);}
@@ -134,6 +138,10 @@ public final class ClipboardBridge implements AutoCloseable {
         if(clip!=null)for(int i=0;i<clip.getItemCount();i++){
             ClipData.Item item=clip.getItemAt(i);identity.append(item.getText()).append('\0').append(item.getHtmlText()).append('\0').append(item.getUri()).append('\0');
         }
+        // An app marks a password so; the host keeps it out of its history.
+        boolean sensitive=clip!=null&&clip.getDescription().getExtras()!=null
+                &&clip.getDescription().getExtras().getBoolean(ClipDescription.EXTRA_IS_SENSITIVE);
+        identity.append(sensitive);
         String observed=identity.toString();
         if(observed.equals(lastObserved))return null;
         lastObserved=observed;imported=null;
@@ -145,6 +153,7 @@ public final class ClipboardBridge implements AutoCloseable {
         if(!referencesImported)ClipboardProvider.replace(null);
         JSONObject desc=new JSONObject().put("id",session+"-"+(++sequence)).put("base",base)
                 .put("text",JSONObject.NULL).put("html",JSONObject.NULL).put("blobs",new JSONArray());
+        if(sensitive&&hostKnowsSensitive)desc.put("sensitive",true);
         Stored result=new Stored(desc);long total=0;
         try{
             if(clip!=null){
