@@ -44,6 +44,8 @@ public final class NotificationBridge extends NotificationListenerService
     private static final String TRANSIENT = "droidloom.transient";
     // Room for a 96 px large icon in hex next to the longest texts.
     private static final int MAX_FRAME = 262144;
+    // The host's limits, in bytes of UTF-8.
+    private static final int MAX_KEY = 2048, MAX_GROUP = 512, MAX_CATEGORY = 64;
     private final Context context;
     private final Handler main;
     private final Object lock = new Object();
@@ -101,6 +103,28 @@ public final class NotificationBridge extends NotificationListenerService
             return override == Notification.VISIBILITY_PRIVATE
                     && app != Notification.VISIBILITY_PUBLIC ? "private" : "";
         }
+        /** Whether the host takes this key. It names the entry in commands, so it is never cut. */
+        static boolean fits(String key) {
+            return key.indexOf('\0')<0 && size(key)<=MAX_KEY;
+        }
+        static String category(String category) {
+            if(category==null) return "";
+            String value=category.replace("\0","");
+            int end=0;
+            for(int bytes=0;end<value.length();) {
+                int point=value.codePointAt(end);
+                bytes+=point<0x80?1:point<0x800?2:point<0x10000?3:4;
+                if(bytes>MAX_CATEGORY) break;
+                end+=Character.charCount(point);
+            }
+            return value.substring(0,end);
+        }
+        /** A group key the host takes. A long one is hashed: cut, two could become one. */
+        static String group(String key) {
+            return key.indexOf('\0')<0 && size(key)<=MAX_GROUP ? key
+                    : UUID.nameUUIDFromBytes(key.getBytes(StandardCharsets.UTF_8)).toString();
+        }
+        private static int size(String value) { return value.getBytes(StandardCharsets.UTF_8).length; }
     }
     public NotificationBridge(Context context) { this.context=context; main=new Handler(context.getMainLooper()); }
     /** Names the media sessions the host shows as players; their notifications stay here. */
@@ -162,6 +186,8 @@ public final class NotificationBridge extends NotificationListenerService
         }
     }
     private void put(StatusBarNotification sbn, RankingMap map, boolean live) {
+        // An app's tag is part of the key and may be of any length.
+        if (!Rules.fits(sbn.getKey())) return;
         Ranking rank = new Ranking();
         boolean ranked = map!=null && map.getRanking(sbn.getKey(),rank);
         int importance=ranked?rank.getImportance():NotificationManager.IMPORTANCE_DEFAULT;
@@ -320,11 +346,11 @@ public final class NotificationBridge extends NotificationListenerService
                 .put("alert",alert)
                 .put("transient",transientNotice(sbn))
                 // Ungrouped notifications get a unique group key; the host groups those by app.
-                .put("group",sbn.isGroup()?text(sbn.getGroupKey(),512):"")
+                .put("group",sbn.isGroup()?Rules.group(sbn.getGroupKey()):"")
                 .put("summary",n.isGroupSummary())
                 .put("when",n.when!=0?n.when:sbn.getPostTime())
                 .put("progress",progress)
-                .put("category",n.category==null?"":text(n.category,64))
+                .put("category",Rules.category(n.category))
                 // A notification for every user (-1) shows as the current one's.
                 .put("user",sbn.getNormalizedUserId()).put("component",component)
                 // The host names the app icon through its desktop entry when it has one.

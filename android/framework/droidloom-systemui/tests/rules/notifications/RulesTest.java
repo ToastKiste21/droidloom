@@ -21,7 +21,33 @@ public final class RulesTest {
         String actual = NotificationBridge.Rules.visibility(app, override);
         if (!actual.equals(wanted)) throw new AssertionError(app + " " + override + ": " + actual);
     }
+    private static void check(boolean right, String what) {
+        if (!right) throw new AssertionError(what);
+    }
+    private static int bytes(String value) {
+        return value.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+    }
+    /** What an app chooses freely stays inside the host's limits, which are in bytes. */
+    private static void limits() {
+        check(NotificationBridge.Rules.category(null).isEmpty(), "no category");
+        check(NotificationBridge.Rules.category("call").equals("call"), "category");
+        check(NotificationBridge.Rules.category("\u00fc".repeat(64)).equals("\u00fc".repeat(32)),
+                "umlauts");
+        String faces = NotificationBridge.Rules.category("a" + "\ud83d\ude00".repeat(40));
+        check(faces.equals("a" + "\ud83d\ude00".repeat(15)), "whole characters");
+        String wide = "0|test.app|g:" + "\u4e16".repeat(400);
+        String group = NotificationBridge.Rules.group(wide);
+        check(bytes(group) <= 512 && group.equals(NotificationBridge.Rules.group(wide)), "group");
+        check(!group.equals(NotificationBridge.Rules.group(wide + "x")), "two long groups");
+        check(NotificationBridge.Rules.group("0|test.app|g:chat").equals("0|test.app|g:chat"),
+                "short group");
+        check(NotificationBridge.Rules.fits("k".repeat(2048)), "key");
+        check(!NotificationBridge.Rules.fits("k".repeat(2049)), "long key");
+        check(!NotificationBridge.Rules.fits("\u00fc".repeat(1025)), "long key in bytes");
+        check(!NotificationBridge.Rules.fits("a\0b"), "NUL in a key");
+    }
     public static void main(String[] args) {
+        limits();
         String call = Notification.CATEGORY_CALL, alarm = Notification.CATEGORY_ALARM;
         int unknown = Notification.CallStyle.CALL_TYPE_UNKNOWN;
         int incoming = Notification.CallStyle.CALL_TYPE_INCOMING;
