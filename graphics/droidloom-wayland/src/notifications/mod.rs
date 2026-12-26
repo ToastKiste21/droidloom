@@ -571,6 +571,12 @@ fn notify_hints(n: &Note, quiet: bool) -> (&'static str, HashMap<&'static str, V
     let category = match n.ringing {
         Some(Ringing::Call) => "call.incoming",
         Some(Ringing::Alarm) => "alarm.ringing",
+        // The app's own word: it cannot claim what only the host may say.
+        None if ["call.incoming", "alarm.ringing"].contains(&n.category.as_str())
+            || n.category.starts_with("x-denial.") =>
+        {
+            ""
+        }
         None => n.category.as_str(),
     };
     if !category.is_empty() {

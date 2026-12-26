@@ -63,6 +63,8 @@ the desktop shows it until it is answered or taken back. It rings when the app
 posted it with a high importance and either as an incoming `CallStyle` or with a
 full-screen intent, and Android's do not disturb lets it through. A call that
 goes on is an ordinary resident notification again, with the category `call`.
+An app that names one of these two categories or an `x-denial.` one itself gets
+none.
 
 `x-denial-visibility` (string) says what Android would hide on its lock screen:
 

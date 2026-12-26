@@ -697,6 +697,18 @@ fn a_ringing_call_is_a_critical_banner_and_one_going_on_is_history() {
     assert!(flag(&hints, "resident") && !flag(&hints, "x-denial-alert"));
 }
 #[test]
+fn an_app_cannot_name_a_category_that_only_the_host_gives() {
+    let mut n = note("v1");
+    for category in ["call.incoming", "alarm.ringing", "x-denial.toast"] {
+        n.category = category.into();
+        assert_eq!(hint(&notify_hints(&n, false).1, "category"), None);
+    }
+    for category in ["call", "alarm", "msg", "missed_call"] {
+        n.category = category.into();
+        assert_eq!(hint(&notify_hints(&n, false).1, "category"), Some(category));
+    }
+}
+#[test]
 fn what_android_hides_on_its_lock_screen_reaches_the_host() {
     let mut n = note("v1");
     assert_eq!(
