@@ -140,6 +140,27 @@ public final class NotificationBridge extends NotificationListenerService
     @Override public void onNotificationRemoved(StatusBarNotification sbn) {
         synchronized(lock) { active.remove(sbn.getKey()); alerting.remove(sbn.getKey()); dirty=true; lock.notifyAll(); }
     }
+    /**
+     * What the user hides on the lock screen comes as a new ranking, without a new post. Only
+     * that is taken from it: a call that rings goes on ringing on the host.
+     */
+    @Override public void onNotificationRankingUpdate(RankingMap ranking) {
+        synchronized(lock) {
+            boolean changed=false;
+            Ranking rank=new Ranking();
+            for(java.util.Map.Entry<String,Entry> item:active.entrySet()) {
+                if(!ranking.getRanking(item.getKey(),rank)) continue;
+                Entry entry=item.getValue();
+                String visibility=Rules.visibility(entry.sbn.getNotification().visibility,
+                        rank.getLockscreenVisibilityOverride());
+                if(visibility.equals(entry.visibility)) continue;
+                item.setValue(new Entry(entry.sbn,session+"-"+(++generation),entry.importance,
+                        entry.ringing,visibility));
+                changed=true;
+            }
+            if(changed) { dirty=true; lock.notifyAll(); }
+        }
+    }
     private void put(StatusBarNotification sbn, RankingMap map, boolean live) {
         Ranking rank = new Ranking();
         boolean ranked = map!=null && map.getRanking(sbn.getKey(),rank);
@@ -317,12 +338,14 @@ public final class NotificationBridge extends NotificationListenerService
     /** A toast never waits for the host: it is shown now or not at all, and never on the lock screen. */
     @Override public boolean showToast(int uid, String packageName, String text, boolean longer) {
         if("1".equals(SystemProperties.get("sys.droidloom.host_locked"))) return false;
+        String shown=text(text,1024);
+        if(shown.isBlank()) return false;
         try {
             String label=context.getPackageManager().getApplicationLabel(
                     context.getPackageManager().getApplicationInfo(packageName,0)).toString();
             Intent launch=context.getPackageManager().getLaunchIntentForPackage(packageName);
             JSONObject toast=new JSONObject().put("type","toast").put("package",packageName)
-                    .put("app",text(label,256)).put("text",text(text,1024)).put("long",longer)
+                    .put("app",text(label,256)).put("text",shown).put("long",longer)
                     .put("user",UserHandle.getUserId(uid)).put("component",
                             launch==null || launch.getComponent()==null ? "" : launch.getComponent().flattenToString());
             synchronized(lock) {
