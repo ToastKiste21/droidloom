@@ -83,9 +83,11 @@ public final class NotificationBridge extends NotificationListenerService
          * "call" or "alarm" while one rings and wants the user at once, else "". Android
          * marks it with a full-screen intent, or as an incoming CallStyle. A call going on
          * has the same category, and neither. `quiet`: do not disturb holds it back.
+         * Any app can write the call type; Android checks its right to it only with the style.
          */
-        static String ringing(String category, int callType, boolean fullScreen, int importance,
-                boolean quiet) {
+        static String ringing(String category, boolean callStyle, int type, boolean fullScreen,
+                int importance, boolean quiet) {
+            int callType = callStyle ? type : Notification.CallStyle.CALL_TYPE_UNKNOWN;
             if (quiet || importance < NotificationManager.IMPORTANCE_HIGH) return "";
             if (callType == Notification.CallStyle.CALL_TYPE_INCOMING) return "call";
             if (callType != Notification.CallStyle.CALL_TYPE_UNKNOWN || !fullScreen) return "";
@@ -201,7 +203,8 @@ public final class NotificationBridge extends NotificationListenerService
                 & (NotificationManager.Policy.SUPPRESSED_EFFECT_PEEK
                         | NotificationManager.Policy.SUPPRESSED_EFFECT_FULL_SCREEN_INTENT))!=0);
         String ringing=n.isGroupSummary() ? "" : Rules.ringing(n.category,
-                n.extras.getInt(Notification.EXTRA_CALL_TYPE), n.fullScreenIntent!=null, importance, quiet);
+                n.isStyle(Notification.CallStyle.class), n.extras.getInt(Notification.EXTRA_CALL_TYPE),
+                n.fullScreenIntent!=null, importance, quiet);
         String visibility=Rules.visibility(n.visibility,
                 ranked?rank.getLockscreenVisibilityOverride():Ranking.VISIBILITY_NO_OVERRIDE);
         active.put(sbn.getKey(),new Entry(sbn,session+"-"+(++generation),importance,ringing,visibility));

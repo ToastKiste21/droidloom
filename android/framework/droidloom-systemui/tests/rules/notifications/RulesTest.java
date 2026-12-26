@@ -10,7 +10,12 @@ public final class RulesTest {
 
     private static void ringing(String wanted, String category, int callType, boolean fullScreen,
             int importance, boolean quiet) {
-        String actual = NotificationBridge.Rules.ringing(category, callType, fullScreen,
+        ringing(wanted, category, callType != Notification.CallStyle.CALL_TYPE_UNKNOWN, callType,
+                fullScreen, importance, quiet);
+    }
+    private static void ringing(String wanted, String category, boolean callStyle, int callType,
+            boolean fullScreen, int importance, boolean quiet) {
+        String actual = NotificationBridge.Rules.ringing(category, callStyle, callType, fullScreen,
                 importance, quiet);
         if (!actual.equals(wanted)) {
             throw new AssertionError(category + " " + callType + " " + fullScreen + " " + importance
@@ -56,6 +61,9 @@ public final class RulesTest {
         ringing("call", null, incoming, false, HIGH, false);
         ringing("call", call, unknown, true, HIGH, false);
         ringing("alarm", alarm, unknown, true, HIGH, false);
+        // The bare extra without the style is any app's to write.
+        ringing("", call, false, incoming, false, HIGH, false);
+        ringing("", null, false, incoming, true, HIGH, false);
         // A call going on or being screened, and one that never asked for the screen.
         ringing("", call, Notification.CallStyle.CALL_TYPE_ONGOING, true, HIGH, false);
         ringing("", call, Notification.CallStyle.CALL_TYPE_SCREENING, true, HIGH, false);
