@@ -347,8 +347,12 @@ impl Peer {
                         complete.push(Update::Remove { key, version });
                     }
                 }
-                Frame::Toast(toast) if self.hello && toast.valid() => {
-                    complete.push(Update::Toast(toast));
+                // An app chooses what it says: a toast that cannot be shown is
+                // lost, and the notifications go on.
+                Frame::Toast(toast) if self.hello => {
+                    if toast.valid() {
+                        complete.push(Update::Toast(toast));
+                    }
                 }
                 Frame::ToastHide if self.hello => complete.push(Update::ToastHide),
                 _ => return Err("invalid notification sequence".into()),

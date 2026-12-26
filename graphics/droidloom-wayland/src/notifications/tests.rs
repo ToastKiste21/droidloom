@@ -358,6 +358,9 @@ fn dbus_and_android_socket_lifecycle() {
             ));
             frame(&socket, serde_json::json!({"type":"toast_hide"})).await;
             quiet(&rx).await;
+            // One without words is lost, and the connection stays.
+            frame(&socket, toast("", false)).await;
+            quiet(&rx).await;
             // The desktop took one down by itself: nothing is left to hide.
             frame(&socket, toast("Gone", false)).await;
             assert!(matches!(
@@ -714,15 +717,12 @@ fn toasts_are_bounded_and_need_a_hello() {
         [Update::Toast(t)] if t.text == "Copied"
     ));
     assert!(peer(false).ingest(&toast("test.app", "Copied")).is_err());
-    assert!(peer(true).ingest(&toast("test.app", "")).is_err());
-    assert!(
-        peer(true)
-            .ingest(&toast("test.app", &"x".repeat(5000)))
-            .is_err()
-    );
-    assert!(
-        peer(true)
-            .ingest(&toast("test app/../x", "Copied"))
-            .is_err()
-    );
+    // One that cannot be shown is lost, and the connection stays.
+    for (package, text) in [
+        ("test.app", ""),
+        ("test.app", "x".repeat(5000).as_str()),
+        ("test app/../x", "Copied"),
+    ] {
+        assert!(peer(true).ingest(&toast(package, text)).unwrap().is_empty());
+    }
 }
