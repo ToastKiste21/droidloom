@@ -17,7 +17,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ExitStatus};
+use std::process::{Child, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -2402,8 +2402,39 @@ fn iio_attribute(devices: &Path, attributes: &[&str]) -> bool {
     })
 }
 
+/// Whether steinerd offers a sensor, by its property `has`. Android gets the
+/// light and the steps from there and nowhere else (`droidloom-devices`). Asked
+/// only where the kernel has the sensor: a steinerd that just started says no
+/// until it has looked, so a no counts after a while.
+fn steinerd_offers(has: &str) -> bool {
+    for _ in 0..20 {
+        // A process of its own: the bus of a host without steinerd says so at
+        // once, and one that hangs holds Android back for a moment only.
+        let answer = droidloom_cpu_placement::command("busctl")
+            .args(["--system", "--timeout=3", "get-property", "org.steinerd"])
+            .args(["/org/steinerd", "org.steinerd.Sensors1", has])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        match answer {
+            Ok(output) if output.status.success() => {
+                if output.stdout.trim_ascii() == b"b true" {
+                    return true;
+                }
+            }
+            _ => return false,
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
 /// The features of the devices this host has and others lack.
-fn host_device_features(sys: &Path, infrared: bool) -> Vec<&'static str> {
+fn host_device_features(
+    sys: &Path,
+    infrared: bool,
+    offered: impl Fn(&str) -> bool,
+) -> Vec<&'static str> {
     let iio = sys.join("bus/iio/devices");
     [
         (
@@ -2412,11 +2443,12 @@ fn host_device_features(sys: &Path, infrared: bool) -> Vec<&'static str> {
         ),
         (
             "android.hardware.sensor.light",
-            iio_attribute(&iio, &["in_illuminance_input", "in_illuminance_raw"]),
+            iio_attribute(&iio, &["in_illuminance_input", "in_illuminance_raw"])
+                && offered("HasLight"),
         ),
         (
             "android.hardware.sensor.stepcounter",
-            iio_attribute(&iio, &["in_steps_input"]),
+            iio_attribute(&iio, &["in_steps_input"]) && offered("HasSteps"),
         ),
         ("android.hardware.consumerir", infrared),
     ]
@@ -2431,7 +2463,7 @@ fn host_device_features(sys: &Path, infrared: bool) -> Vec<&'static str> {
 /// be.
 fn bind_host_device_features(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentError> {
     let target = root.join("vendor/etc/permissions/android.hardware.droidloom_host_devices.xml");
-    let features = host_device_features(Path::new("/sys"), infrared_transmitter());
+    let features = host_device_features(Path::new("/sys"), infrared_transmitter(), steinerd_offers);
     if !target.is_file() || features.is_empty() {
         return Ok(());
     }
@@ -2985,7 +3017,7 @@ mod tests {
     #[test]
     fn only_devices_the_host_has_become_features() {
         let sys = tempfile::tempdir().unwrap();
-        assert!(host_device_features(sys.path(), false).is_empty());
+        assert!(host_device_features(sys.path(), false, |_| true).is_empty());
         let put = |path: &str, text: &str| {
             let path = sys.path().join(path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -2994,12 +3026,12 @@ mod tests {
         put("class/leds/rgb:status/max_brightness", "255");
         put("class/leds/rgb:status/multi_intensity", "0 0 0");
         put("bus/iio/devices/iio:device0/in_accel_x_raw", "1");
-        assert!(host_device_features(sys.path(), false).is_empty());
+        assert!(host_device_features(sys.path(), false, |_| true).is_empty());
         put("class/leds/white:flash/max_brightness", "7\n");
         put("class/leds/white:flash/flash_strobe", "0");
         put("bus/iio/devices/iio:device7/in_illuminance_input", "3");
         assert_eq!(
-            host_device_features(sys.path(), true),
+            host_device_features(sys.path(), true, |_| true),
             [
                 "android.hardware.camera.flash",
                 "android.hardware.sensor.light",
@@ -3008,8 +3040,13 @@ mod tests {
         );
         put("bus/iio/devices/iio:device5/in_steps_input", "0");
         assert!(
-            host_device_features(sys.path(), false)
+            host_device_features(sys.path(), false, |has| has == "HasSteps")
                 .contains(&"android.hardware.sensor.stepcounter")
+        );
+        // Without steinerd Android has neither sensor.
+        assert_eq!(
+            host_device_features(sys.path(), false, |_| false),
+            ["android.hardware.camera.flash"]
         );
     }
 
