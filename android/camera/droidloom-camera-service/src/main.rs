@@ -765,6 +765,9 @@ impl Worker {
             Ok(preview) => preview,
             Err(Lost::Late) => {
                 eprintln!("droidloom camera {}: no preview in time", self.camera.id);
+                if flash {
+                    self.flash_over();
+                }
                 fail_request(&*self.callback, &request);
                 return;
             }
