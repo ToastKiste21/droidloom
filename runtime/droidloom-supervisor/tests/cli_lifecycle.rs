@@ -227,3 +227,81 @@ fn lifecycle_rejects_a_symlink_runtime_directory() {
     );
     assert!(!target.path().join("session.env").exists());
 }
+
+/// A launcher entry has no terminal: a launch that fails tells the desktop,
+/// once, and never quotes the log lines after the reason.
+#[test]
+fn a_failed_launch_with_notify_reaches_the_desktop() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    for (arguments, ok, boot_notice, locale, expected) in [
+        (
+            &["--notify"][..],
+            false,
+            false,
+            "C",
+            Some("Could not open the app"),
+        ),
+        (
+            &["--notify"],
+            false,
+            false,
+            "de_DE.UTF-8",
+            Some("App konnte nicht geöffnet werden"),
+        ),
+        (&["--notify"], true, false, "C", None),
+        (&["--notify"], false, true, "C", None),
+        (&[], false, false, "C", None),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let busctl = directory.path().join("busctl");
+        fs::write(
+            &busctl,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$CALL_LOG\"\necho 'u 7'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&busctl, fs::Permissions::from_mode(0o755)).unwrap();
+        let log = directory.path().join("calls");
+        if boot_notice {
+            fs::create_dir(directory.path().join("droidloom")).unwrap();
+            fs::write(directory.path().join("droidloom/boot-notice"), "7\n").unwrap();
+        }
+        let socket = directory.path().join("control.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).unwrap();
+            let mut response = serde_json::to_vec(&serde_json::json!({
+                "ok": ok, "state": "running",
+                "message": "the app is not installed:\n  private log line",
+            }))
+            .unwrap();
+            response.push(b'\n');
+            stream.write_all(&response).unwrap();
+        });
+        let output = Command::new(env!("CARGO_BIN_EXE_droidloomctl"))
+            .args(["--socket"])
+            .arg(socket)
+            .args(["launch", "org.example.app"])
+            .args(arguments)
+            .env("PATH", directory.path())
+            .env("CALL_LOG", &log)
+            .env("XDG_RUNTIME_DIR", directory.path())
+            .env("LC_ALL", locale)
+            .output()
+            .unwrap();
+        worker.join().unwrap();
+        assert_eq!(output.status.success(), ok, "{output:?}");
+        let calls = fs::read_to_string(log).unwrap_or_default();
+        match expected {
+            Some(summary) => {
+                assert_eq!(calls.matches("Notify\n").count(), 1, "{calls}");
+                assert!(calls.contains(&format!("{summary}\nthe app is not installed\n")));
+                assert!(!calls.contains("private"));
+            }
+            None => assert!(calls.is_empty(), "{calls}"),
+        }
+    }
+}

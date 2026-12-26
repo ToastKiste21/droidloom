@@ -4,6 +4,7 @@
 //! recovery companion follows the boot and closes it once Android is ready.
 //! Either replaces it with the reason Android did not start. The notice's ID
 //! lives in the session's runtime directory, so a restart reuses the notice.
+use crate::words::Language;
 use std::{env, fs, os::unix::fs::DirBuilderExt, path::PathBuf, process::Stdio};
 
 const SERVICE: &str = "org.freedesktop.Notifications";
@@ -40,15 +41,18 @@ impl BootNotice {
         Self { id, record }
     }
 
-    /// Shows that Droidloom is starting, in place of an earlier notice.
+    /// Whether one is up, and so tells about Android already.
+    #[must_use]
+    pub fn shown(&self) -> bool {
+        self.id != 0
+    }
+
+    /// Shows that Android is starting, in place of an earlier notice.
     #[must_use]
     pub fn starting() -> Self {
         let mut notice = Self::current();
-        notice.show(
-            "Droidloom is starting",
-            "Android apps open once it is ready.",
-            STARTING_TIMEOUT_MS,
-        );
+        let (summary, body) = Language::current().starting();
+        notice.show(summary, body, STARTING_TIMEOUT_MS);
         notice
     }
 
@@ -69,7 +73,7 @@ impl BootNotice {
             return;
         }
         let reason = reason.lines().next().unwrap_or(reason);
-        self.show("Droidloom could not start", reason, 0);
+        self.show(Language::current().start_failed(), reason, 0);
     }
 
     fn show(&mut self, summary: &str, body: &str, timeout_ms: u32) {
@@ -105,7 +109,7 @@ pub fn notify(replaces: u32, summary: &str, body: &str, timeout_ms: u32) -> Opti
     let shown = busctl(&[
         "Notify",
         "susssasa{sv}i",
-        "Droidloom",
+        "Android",
         &replaces,
         "",
         summary,

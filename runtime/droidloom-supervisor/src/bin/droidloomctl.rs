@@ -17,6 +17,7 @@ use droidloom_supervisor::control::{
     ControlError, ControlRequest, ControlResponse, DEFAULT_CELL_SPEC, DEFAULT_CONTROL_SOCKET,
     HwuiRenderer, found_stopped, install_apk_with_progress, request, request_with_progress,
 };
+use droidloom_supervisor::words::Language;
 use droidloom_window_policy::{
     LogicalSize, SessionMode, WindowPolicyPaths, WindowPolicyStore, WindowPreference,
 };
@@ -155,6 +156,9 @@ enum Command {
         /// Android user identifier.
         #[arg(long, default_value_t = 0)]
         user: u32,
+        /// Show a failure as a desktop notification.
+        #[arg(long)]
+        notify: bool,
         /// Expected cell specification.
         #[arg(long, default_value = DEFAULT_CELL_SPEC)]
         spec: PathBuf,
@@ -229,6 +233,27 @@ fn main() {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    let notify_launch = matches!(cli.command, Command::Launch { notify: true, .. });
+    let result = execute(cli);
+    if notify_launch && let Err(error) = &result {
+        launch_failed(&error.to_string());
+    }
+    result
+}
+
+/// Tells a user without a terminal that the app they tapped does not open.
+/// When Android itself did not start, the boot notice says so already.
+fn launch_failed(reason: &str) {
+    if BootNotice::current().shown() {
+        return;
+    }
+    // Only the reason itself: the lines after it can quote logs.
+    let line = reason.lines().next().unwrap_or_default();
+    let body: String = line.trim_end_matches(':').chars().take(160).collect();
+    let _ = notify(0, Language::current().launch_failed(), &body, 10_000);
+}
+
+fn execute(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     if let Command::Gpu { choice } = &cli.command {
         return gpu(choice.as_ref());
     }
@@ -313,7 +338,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Command::Gpu { .. } | Command::ResetData => unreachable!("handled by package setup"),
             Command::Update { clean, build_only } => {
                 if PathBuf::from("/usr/share/droidloom/package.json").is_file() {
-                    return Err("Droidloom came as a package; your package manager updates it.".into());
+                    return Err(
+                        "Droidloom came as a package; your package manager updates it.".into(),
+                    );
                 }
                 let mut command = droidloom_cpu_placement::command("/usr/bin/droidloom-update");
                 if clean {
@@ -362,6 +389,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 component,
                 resolution,
                 user,
+                notify: _,
                 spec,
             } => ControlRequest::Launch {
                 spec,
@@ -432,8 +460,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         };
         if cli.cell {
             // The session's start shows the boot notice; recovery closes it.
-            let notice = matches!(control_request, ControlRequest::Start { .. })
-                .then(BootNotice::starting);
+            let notice =
+                matches!(control_request, ControlRequest::Start { .. }).then(BootNotice::starting);
             let response = request(&cli.socket, &control_request);
             if let Some(notice) = notice {
                 match &response {
@@ -585,11 +613,14 @@ fn set_dpi_per_scale(file: &std::path::Path, dpi: u32) -> Result<(), Box<dyn std
 }
 
 /// GPU choice is package setup's: it rewrites the root-owned configuration.
-fn gpu(choice: Option<&droidloom_supervisor::host_gpu::GpuChoice>) -> Result<(), Box<dyn std::error::Error>> {
+fn gpu(
+    choice: Option<&droidloom_supervisor::host_gpu::GpuChoice>,
+) -> Result<(), Box<dyn std::error::Error>> {
     if !PathBuf::from("/usr/share/droidloom/package.json").is_file() {
         return Err("choosing the GPU needs the installed package; a source installation reads \"gpu\" from /etc/droidloom/cell.json at droidloomctl update".into());
     }
-    let mut command = droidloom_cpu_placement::command("/usr/lib/droidloom/droidloom-package-helper");
+    let mut command =
+        droidloom_cpu_placement::command("/usr/lib/droidloom/droidloom-package-helper");
     command.arg("gpu");
     if let Some(choice) = choice {
         command.arg(choice.to_string());
@@ -662,8 +693,8 @@ impl InstallNotice {
     fn new(apk: &std::path::Path) -> Self {
         let file = apk.file_name().unwrap_or(apk.as_os_str());
         let file = file.to_string_lossy().into_owned();
-        let body = "Android starts first if it is not running.";
-        let id = notify(0, &format!("Installing {file}"), body, 0).unwrap_or(0);
+        let (summary, body) = Language::current().installing(&file);
+        let id = notify(0, &summary, body, 0).unwrap_or(0);
         Self { id, file }
     }
 
@@ -673,10 +704,11 @@ impl InstallNotice {
             Ok(response) => Some(response.message.clone()),
             Err(error) => Some(error.to_string()),
         };
+        let words = Language::current();
         let (summary, body, timeout) = match &failure {
-            None => (format!("Installed {}", self.file), "", 10_000),
+            None => (words.installed(&self.file), "", 10_000),
             Some(reason) => (
-                format!("Could not install {}", self.file),
+                words.install_failed(&self.file),
                 reason.lines().next().unwrap_or_default(),
                 0,
             ),
@@ -701,14 +733,26 @@ const USER_UNITS: [&str; 6] = [
 fn failure_lines(since: u64) -> String {
     let none = String::from("; see");
     let Ok(output) = droidloom_cpu_placement::command("journalctl")
-        .args(["--user", "-u", "droidloom.service", "-o", "cat", "-n", "12", "--no-pager"])
+        .args([
+            "--user",
+            "-u",
+            "droidloom.service",
+            "-o",
+            "cat",
+            "-n",
+            "12",
+            "--no-pager",
+        ])
         .arg(format!("--since=@{since}"))
         .output()
     else {
         return none;
     };
     let text = String::from_utf8_lossy(&output.stdout);
-    let lines: Vec<_> = text.lines().filter(|line| !line.trim().is_empty()).collect();
+    let lines: Vec<_> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
     if lines.is_empty() {
         return none;
     }

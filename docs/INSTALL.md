@@ -289,7 +289,7 @@ a crash loop. Inspect `journalctl --user -u droidloom-recovery.service`, then us
 application state. This watches process exits; a live but hung Android process
 still needs diagnosis.
 
-Each start shows a “Droidloom is starting” notification. Recovery follows
+Each start shows a “Android is starting” notification. Recovery follows
 Android's boot and closes it once Android is ready; if Android does not start,
 the notification says why and stays until dismissed.
 

@@ -696,7 +696,7 @@ fn desktop_entry(
         (" %u", format!("MimeType={links}\n"))
     };
     format!(
-        "[Desktop Entry]\nType=Application\nVersion=1.0\nName={}\nComment=Android application via Droidloom\nTryExec=/usr/bin/droidloomctl\nExec=/usr/bin/droidloomctl launch {} --component {} --user {}{uri}\nIcon={}\n{links}Terminal=false\nStartupNotify=true\nCategories=X-Droidloom;\nStartupWMClass={}\nX-Droidloom-Managed=true\nX-Droidloom-Package={}\nX-Droidloom-Component={}\nX-Droidloom-User={}\n",
+        "[Desktop Entry]\nType=Application\nVersion=1.0\nName={}\nComment=Android application via Droidloom\nTryExec=/usr/bin/droidloomctl\nExec=/usr/bin/droidloomctl launch {} --component {} --user {} --notify{uri}\nIcon={}\n{links}Terminal=false\nStartupNotify=true\nCategories=X-Droidloom;\nStartupWMClass={}\nX-Droidloom-Managed=true\nX-Droidloom-Package={}\nX-Droidloom-Component={}\nX-Droidloom-User={}\n",
         escape_desktop_value(&application.name),
         application.package,
         application.component,
@@ -1146,7 +1146,7 @@ mod tests {
         reconcile(&paths, &mut source).unwrap();
         let desktop = fs::read_to_string(&path).unwrap();
         assert!(desktop.contains("Name=Renamed Game\n"));
-        assert!(desktop.contains("--user 0 --resolution 2560x1440\n"));
+        assert!(desktop.contains("--user 0 --notify --resolution 2560x1440\n"));
         assert_eq!(desktop.matches("X-Droidloom-Resolution=").count(), 1);
         assert_eq!(reconcile(&paths, &mut source).unwrap().launchers_updated, 0);
         fs::write(
@@ -1168,7 +1168,7 @@ mod tests {
         let entry = desktop_entry(&application, 0, Some("droidloom-icon"), &BTreeSet::new());
         assert!(entry.contains("Name=Firefox\\nAndroid"));
         assert!(entry.contains(
-            "Exec=/usr/bin/droidloomctl launch org.mozilla.firefox --component org.mozilla.firefox/.App --user 0"
+            "Exec=/usr/bin/droidloomctl launch org.mozilla.firefox --component org.mozilla.firefox/.App --user 0 --notify"
         ));
         assert!(!entry.contains("droidloomctl start"));
         assert!(!entry.contains("MimeType"));
@@ -1189,7 +1189,7 @@ mod tests {
             .into();
         let entry = desktop_entry(&application, 0, None, &host);
         assert!(entry.contains("\nMimeType=x-scheme-handler/tg;x-scheme-handler/org.chat;\n"));
-        assert!(entry.contains("launch org.chat --component org.chat/.App --user 0 %u\n"));
+        assert!(entry.contains("launch org.chat --component org.chat/.App --user 0 --notify %u\n"));
     }
 
     #[test]

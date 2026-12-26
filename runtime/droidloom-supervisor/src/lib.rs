@@ -7,10 +7,10 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod adb;
-mod authentication;
-pub mod cgroup_delegation;
 mod app_properties;
+mod authentication;
 pub mod boot_notice;
+pub mod cgroup_delegation;
 pub mod control;
 mod cpu_placement;
 pub mod development;
@@ -28,6 +28,7 @@ pub mod storage_backup;
 pub mod storage_migration;
 mod tracing;
 mod user_folders;
+pub mod words;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display};
@@ -171,7 +172,10 @@ impl GraphicsBackend {
                 ("ro.hardware.vulkan", "panfrost"),
                 ("debug.graphics.angle.force_enable_angle_for_games", "0"),
             ],
-            Self::Forwarding => &[("ro.hardware.vulkan", "droidloom"), ("ro.hardware.egl", "angle")],
+            Self::Forwarding => &[
+                ("ro.hardware.vulkan", "droidloom"),
+                ("ro.hardware.egl", "angle"),
+            ],
         }
     }
 
@@ -826,7 +830,10 @@ mod tests {
         );
         json["graphics_backend"] = serde_json::json!("forwarding");
         let decoded: CellSpec = serde_json::from_value(json.clone()).unwrap();
-        assert_eq!(decoded.graphics_backend.auxiliary_devices(), &["/dev/dma_heap/system"]);
+        assert_eq!(
+            decoded.graphics_backend.auxiliary_devices(),
+            &["/dev/dma_heap/system"]
+        );
         json["graphics_backend"] = serde_json::json!("/dev/dri/card0");
         assert!(serde_json::from_value::<CellSpec>(json).is_err());
     }
@@ -836,13 +843,20 @@ mod tests {
         let input = "ro.product.name=droidloom\nro.hardware.egl=mesa\n";
         assert_eq!(GraphicsBackend::Drm.product_properties(input), input);
         let result = GraphicsBackend::Forwarding.product_properties(input);
-        assert_eq!(result, "ro.product.name=droidloom\nro.hardware.vulkan=droidloom\nro.hardware.egl=angle\n");
-        assert_eq!(GraphicsBackend::Forwarding.product_properties(&result), result);
+        assert_eq!(
+            result,
+            "ro.product.name=droidloom\nro.hardware.vulkan=droidloom\nro.hardware.egl=angle\n"
+        );
+        assert_eq!(
+            GraphicsBackend::Forwarding.product_properties(&result),
+            result
+        );
     }
 
     #[test]
     fn classic_bluetooth_stays_off_over_the_base() {
-        let base = "bluetooth.profile.a2dp.source.enabled=true\nbluetooth.profile.gatt.enabled=true\n";
+        let base =
+            "bluetooth.profile.a2dp.source.enabled=true\nbluetooth.profile.gatt.enabled=true\n";
         let result = override_properties(base, &LOW_ENERGY_ONLY);
         assert!(!result.contains("a2dp.source.enabled=true"));
         assert!(result.contains("bluetooth.profile.a2dp.source.enabled=false\n"));
@@ -852,7 +866,10 @@ mod tests {
     #[test]
     fn mali_games_start_on_mesa() {
         let result = GraphicsBackend::DrmDmaHeap.product_properties("ro.product.name=droidloom\n");
-        assert_eq!(result, "ro.product.name=droidloom\nro.hardware.vulkan=panfrost\ndebug.graphics.angle.force_enable_angle_for_games=0\n");
+        assert_eq!(
+            result,
+            "ro.product.name=droidloom\nro.hardware.vulkan=panfrost\ndebug.graphics.angle.force_enable_angle_for_games=0\n"
+        );
     }
 
     #[test]
