@@ -324,7 +324,8 @@ the user must be allowed to open, and answers once the signal is over. The
 supervisor declares `android.hardware.consumerir` to Android only when the
 host has such a device as the cell starts. It does the same for the features
 of a flash light, a light sensor and a step counter, in one file over the
-image's empty `android.hardware.droidloom_host_devices.xml`.
+image's empty `android.hardware.droidloom_host_devices.xml`; the two sensors
+also have to be steinerd's to offer.
 
 The camera provider also asks for the host's flash light, the LEDs Denial's
 tile drives, and sets its level, up to the LED's `max_brightness` and never as
@@ -715,14 +716,15 @@ everyone; `{"enabled": false}`); the device broker reads the file at each card.
 `cmd notification set_dnd alarms` does, or takes that back; `do_not_disturb`
 reads whether Android is that quiet. Both answer in `do_not_disturb` and fail
 while Android is not ready, without waiting for it. Taking it back ends only
-"alarms only", the level this request sets: a mode the person turned on in
-Android itself goes on. Setting it replaces Android's own "Do not disturb" when
+"alarms only", the level this request sets, and only when this request set it,
+which Android's global setting `droidloom_do_not_disturb` says: a mode the
+person turned on in Android itself goes on. Setting it replaces Android's own "Do not disturb" when
 that was turned on by hand, which does not come back after.
 `droidloom-applications` sends the request: it
 subscribes to Denial's settings document (`settings.document.subscribe` on
 `DENIAL_SOCKET`, else `$XDG_RUNTIME_DIR/denial/control.sock`) and passes on
-`notifications.doNotDisturb`, once at the start and then when it changes, never
-the other way. Without Denial nothing is sent.
+`notifications.doNotDisturb`, at the start, when it changes and when Android
+started again, never the other way. Without Denial nothing is sent.
 
 `show_password` and `set_show_password` (`enabled`) read and set whether Android
 briefly shows characters typed into password fields, and answer in

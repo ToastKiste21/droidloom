@@ -1,14 +1,15 @@
 //! Android follows Denial's "Do not disturb".
 //!
 //! `deniald` sends its settings document at the start and after each change;
-//! `notifications.doNotDisturb` is the switch. It goes to Android once at the
-//! start and when it changes, and nothing comes back: `droidloomd` leaves alone
+//! `notifications.doNotDisturb` is the switch. It goes to Android at the start,
+//! when it changes and when Android started again, perhaps with other storage.
+//! Nothing comes back: `droidloomd` leaves alone
 //! what the person turned on in Android itself while the switch is off. Without
 //! Denial, as on another desktop, this stays silent and looks for it once a
 //! minute.
 
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant};
 use async_io::{Async, Timer};
 use droidloom_supervisor::control::{ControlRequest, request};
 use futures_lite::io::BufReader;
-use futures_lite::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, future};
+use futures_lite::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, future};
 use serde_json::Value;
 
 const SUBSCRIBE: &[u8] = b"{\"version\":1,\"id\":1,\"method\":\"settings.document.subscribe\"}\n";
@@ -28,20 +29,39 @@ const MAX_LINE: usize = 1024 * 1024;
 const RETRY: Duration = Duration::from_secs(2);
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
+/// Tells the thread of [`follow`] that Android started.
+pub struct Starts(Option<UnixStream>);
+
+impl Starts {
+    pub fn android_started(&mut self) {
+        // Without the thread nobody has to know.
+        if let Some(starts) = &mut self.0 {
+            let _ = starts.write_all(&[1]);
+        }
+    }
+}
+
 /// Follows the switch on its own thread for the life of the process.
-pub fn follow(socket: PathBuf) {
+pub fn follow(socket: PathBuf) -> Starts {
     let Some(denial) = denial_socket(
         std::env::var_os("DENIAL_SOCKET"),
         std::env::var_os("XDG_RUNTIME_DIR"),
     ) else {
-        return;
+        return Starts(None);
     };
-    let spawned = thread::Builder::new()
-        .name("droidloom-quiet".into())
-        .spawn(move || future::block_on(run(&denial, socket)));
-    if let Err(error) = spawned {
+    let spawned = UnixStream::pair().and_then(|(starts, started)| {
+        // The catalog never waits for this thread.
+        starts.set_nonblocking(true)?;
+        let started = Async::new(started)?;
+        thread::Builder::new()
+            .name("droidloom-quiet".into())
+            .spawn(move || future::block_on(run(&denial, socket, &started)))?;
+        Ok(starts)
+    });
+    if let Err(error) = &spawned {
         eprintln!("droidloom-applications: do not disturb unavailable: {error}");
     }
+    Starts(spawned.ok())
 }
 
 fn denial_socket(socket: Option<OsString>, runtime: Option<OsString>) -> Option<PathBuf> {
@@ -49,7 +69,7 @@ fn denial_socket(socket: Option<OsString>, runtime: Option<OsString>) -> Option<
     set(socket).or_else(|| Some(set(runtime)?.join("denial/control.sock")))
 }
 
-async fn run(denial: &Path, socket: PathBuf) {
+async fn run(denial: &Path, socket: PathBuf, started: &Async<UnixStream>) {
     let mut android = Android {
         socket,
         wanted: None,
@@ -59,10 +79,10 @@ async fn run(denial: &Path, socket: PathBuf) {
     let mut wait = RETRY;
     let mut reported = false;
     loop {
-        let started = Instant::now();
-        let result = watch(denial, &mut android).await;
+        let since = Instant::now();
+        let result = watch(denial, &mut android, started).await;
         // Denial was there for a while: it is likely to come back soon.
-        if started.elapsed() >= LONGEST_WAIT {
+        if since.elapsed() >= LONGEST_WAIT {
             wait = RETRY;
         }
         // A missing Denial is no error, one that answers otherwise is.
@@ -78,33 +98,61 @@ async fn run(denial: &Path, socket: PathBuf) {
     }
 }
 
+enum Event {
+    /// Denial's settings are in.
+    Settings,
+    AndroidStarted,
+    Retry,
+}
+
+/// Waits for the next start of Android.
+async fn next_start(mut started: &Async<UnixStream>) -> io::Result<Event> {
+    match started.read(&mut [0; 64]).await {
+        Ok(count) if count > 0 => Ok(Event::AndroidStarted),
+        // Nobody says so any more.
+        _ => future::pending().await,
+    }
+}
+
 /// Follows Denial's switch until its socket closes.
-async fn watch(denial: &Path, android: &mut Android) -> io::Result<()> {
+async fn watch(
+    denial: &Path,
+    android: &mut Android,
+    started: &Async<UnixStream>,
+) -> io::Result<()> {
     let mut stream = Async::<UnixStream>::connect(denial).await?;
     stream.write_all(SUBSCRIBE).await?;
     let mut answers = BufReader::new(stream);
     let mut line = Vec::new();
     let mut wait = RETRY;
     loop {
-        let next = async { next_line(&mut answers, &mut line).await.map(|()| true) };
-        let arrived = if android.is_behind() {
-            let retry = async {
-                Timer::after(wait).await;
-                Ok(false)
-            };
-            future::or(next, retry).await?
-        } else {
-            next.await?
+        let behind = android.is_behind();
+        let next = async {
+            next_line(&mut answers, &mut line)
+                .await
+                .map(|()| Event::Settings)
         };
-        if arrived {
-            let quiet = do_not_disturb(&line)?;
-            line.clear();
-            if android.wanted != Some(quiet) {
-                android.wanted = Some(quiet);
+        let retry = async {
+            if !behind {
+                return future::pending().await;
+            }
+            Timer::after(wait).await;
+            Ok(Event::Retry)
+        };
+        match future::or(next, future::or(next_start(started), retry)).await? {
+            Event::Settings => {
+                let quiet = do_not_disturb(&line)?;
+                line.clear();
+                if android.wanted != Some(quiet) {
+                    android.wanted = Some(quiet);
+                    wait = RETRY;
+                }
+            }
+            Event::AndroidStarted => {
+                android.told = None;
                 wait = RETRY;
             }
-        } else {
-            wait = (wait * 2).min(LONGEST_WAIT);
+            Event::Retry => wait = (wait * 2).min(LONGEST_WAIT),
         }
         android.follow();
     }
@@ -193,7 +241,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use super::{denial_socket, do_not_disturb, future, run};
+    use super::{Async, Starts, denial_socket, do_not_disturb, future, run};
 
     const QUIET: &str = r#"{"command":"set_do_not_disturb","enabled":true}"#;
     const LOUD: &str = r#"{"command":"set_do_not_disturb","enabled":false}"#;
@@ -246,10 +294,13 @@ mod tests {
             }
         }
 
-        fn follow(&self) {
+        fn follow(&self) -> Starts {
             let path = |name: &str| self.directory.path().join(name);
             let (denial, socket) = (path("denial.sock"), path("control.sock"));
-            thread::spawn(move || future::block_on(run(&denial, socket)));
+            let (starts, started) = UnixStream::pair().unwrap();
+            let started = Async::new(started).unwrap();
+            thread::spawn(move || future::block_on(run(&denial, socket, &started)));
+            Starts(Some(starts))
         }
 
         fn subscriber(&self) -> UnixStream {
@@ -293,6 +344,23 @@ mod tests {
         host.asked_nothing();
         denial.write_all(switch(true).as_bytes()).unwrap();
         assert_eq!(host.asked(), QUIET);
+    }
+
+    #[test]
+    fn an_android_that_starts_again_is_told_again() {
+        let host = Host::new(Vec::new());
+        let mut starts = host.follow();
+        let mut denial = host.subscriber();
+        denial.write_all(switch(true).as_bytes()).unwrap();
+        assert_eq!(host.asked(), QUIET);
+        starts.android_started();
+        assert_eq!(host.asked(), QUIET);
+        host.asked_nothing();
+        // Without anyone to say so it goes on.
+        drop(starts);
+        host.asked_nothing();
+        denial.write_all(switch(false).as_bytes()).unwrap();
+        assert_eq!(host.asked(), LOUD);
     }
 
     #[test]

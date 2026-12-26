@@ -67,7 +67,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     theme::follow(cli.socket.clone());
-    do_not_disturb::follow(cli.socket.clone());
+    let mut quiet = do_not_disturb::follow(cli.socket.clone());
     loop {
         let mut events = match subscribe_applications(&cli.socket) {
             Ok(stream) => stream,
@@ -77,6 +77,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
         };
+        // The last subscription ended with its Android.
+        quiet.android_started();
         loop {
             // The initial generation forces a full reconciliation on every reconnect.
             // A healthy idle catalog sleeps here with no periodic polling or ART startup.

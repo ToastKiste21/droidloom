@@ -7,6 +7,9 @@ use super::{ControlError, android_command};
 /// `Settings.Global.ZEN_MODE_ALARMS`. Android's "total silence" would mute
 /// alarms too, and a "priority" mode mutes them where its rules say so.
 const ALARMS_ONLY: i32 = 3;
+/// Android's global setting that says the host turned it on. It is kept beside
+/// `zen_mode`, so a backup or other storage brings the two together.
+const BY_HOST: &str = "droidloom_do_not_disturb";
 
 /// Whether Android is as quiet as `set` makes it.
 pub(super) fn read(pid: u32) -> Result<bool, ControlError> {
@@ -16,24 +19,52 @@ pub(super) fn read(pid: u32) -> Result<bool, ControlError> {
 /// Makes Android quiet, or takes that back, and says what came of it.
 pub(super) fn set(pid: u32, enabled: bool) -> Result<&'static str, ControlError> {
     let before = level(pid)?;
-    let Some(wanted) = command(enabled, before) else {
-        return check(enabled, "", before);
+    let by_host = android_command::setting(pid, "global", BY_HOST, 0)? == 1;
+    // Noted before Android is quiet, forgotten once it no longer is.
+    if enabled && !by_host {
+        note(pid, "1")?;
+    }
+    let message = match command(enabled, by_host, before) {
+        Some(wanted) => {
+            let output = android_command::run(
+                pid,
+                10,
+                &["/system/bin/cmd", "notification", "set_dnd", wanted],
+            )?;
+            check(enabled, &output, level(pid)?)?
+        }
+        None => check(enabled, "", before)?,
     };
-    let output = android_command::run(
+    if !enabled && by_host {
+        note(pid, "0")?;
+    }
+    Ok(message)
+}
+
+fn note(pid: u32, by_host: &str) -> Result<(), ControlError> {
+    android_command::run(
         pid,
         10,
-        &["/system/bin/cmd", "notification", "set_dnd", wanted],
-    )?;
-    check(enabled, &output, level(pid)?)
+        &[
+            "/system/bin/cmd",
+            "settings",
+            "put",
+            "global",
+            BY_HOST,
+            by_host,
+        ],
+    )
+    .map(drop)
 }
 
 /// What to tell Android at `level`. "off" ends the mode that is on by hand,
-/// which has another level when the person turned it on in Android.
-fn command(enabled: bool, level: i32) -> Option<&'static str> {
-    match (enabled, level) {
-        (true, _) => Some("alarms"),
-        (false, ALARMS_ONLY) => Some("off"),
-        (false, _) => None,
+/// which is the person's own unless the host turned it on and it still has the
+/// host's level.
+fn command(enabled: bool, by_host: bool, level: i32) -> Option<&'static str> {
+    match (enabled, by_host, level) {
+        (true, _, _) => Some("alarms"),
+        (false, true, ALARMS_ONLY) => Some("off"),
+        (false, _, _) => None,
     }
 }
 
@@ -71,10 +102,12 @@ mod tests {
 
     #[test]
     fn only_what_the_host_turned_on_is_turned_off() {
-        assert_eq!(command(false, 3), Some("off"));
+        assert_eq!(command(false, true, 3), Some("off"));
+        // The person's own "alarms only".
+        assert_eq!(command(false, false, 3), None);
         for level in [0, 1, 2] {
-            assert_eq!(command(false, level), None);
-            assert_eq!(command(true, level), Some("alarms"));
+            assert_eq!(command(false, true, level), None);
+            assert_eq!(command(true, false, level), Some("alarms"));
         }
     }
 
