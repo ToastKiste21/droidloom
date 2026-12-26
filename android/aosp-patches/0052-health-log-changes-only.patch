@@ -1,0 +1,37 @@
+From: Droidloom development build
+Subject: [PATCH] health: log the battery when it changes, not at every poll
+
+The health service writes the battery's values to the kernel log at every
+poll, once a minute on a charger. The cell shares the host's kernel log, so
+on an idle phone about half of the host's journal was this line.
+
+It is now written when the charging status or a power source changes. What
+Android learns is the same: every poll still reaches its callbacks.
+
+diff --git a/health/aidl/default/Health.cpp b/health/aidl/default/Health.cpp
+--- a/health/aidl/default/Health.cpp
++++ b/health/aidl/default/Health.cpp
+@@ -16,6 +16,8 @@
+ 
+ #include "health-impl/Health.h"
+ 
++#include <atomic>
++
+ #include <android-base/file.h>
+ #include <android-base/logging.h>
+ #include <android/binder_manager.h>
+@@ -379,7 +381,13 @@
+         return ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+                 IHealth::STATUS_UNKNOWN, res.getDescription().c_str());
+     }
+-    battery_monitor_.logValues();
++    // Droidloom: the cell shares the host's kernel log. The poll comes every
++    // minute; only a new charging status or source is worth a line there.
++    static std::atomic<int> logged_state{-1};
++    const int state = static_cast<int>(health_info.batteryStatus) << 4 |
++                      health_info.chargerAcOnline << 3 | health_info.chargerUsbOnline << 2 |
++                      health_info.chargerWirelessOnline << 1 | health_info.chargerDockOnline;
++    if (logged_state.exchange(state) != state) battery_monitor_.logValues();
+     OnHealthInfoChanged(health_info);
+     return ndk::ScopedAStatus::ok();
+ }

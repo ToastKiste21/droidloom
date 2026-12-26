@@ -153,21 +153,16 @@ const PATCHES: &[(&str, &str)] = &[
         "frameworks/native",
         "android/surfaceflinger/0009-droidloom-cpu-placement.patch",
     ),
-    (
-        "external/minigbm",
-        "android/graphene/minigbm.patch",
-    ),
+    ("external/minigbm", "android/graphene/minigbm.patch"),
     (
         "packages/modules/Connectivity",
         "android/graphene/connectivity.patch",
     ),
-    (
-        "system/netd",
-        "android/graphene/netd.patch",
-    ),
+    ("system/netd", "android/graphene/netd.patch"),
+    ("hardware/interfaces", "android/graphene/interfaces.patch"),
     (
         "hardware/interfaces",
-        "android/graphene/interfaces.patch",
+        "android/aosp-patches/0052-health-log-changes-only.patch",
     ),
     (
         "frameworks/av",
@@ -413,10 +408,7 @@ const PATCHES: &[(&str, &str)] = &[
         "frameworks/native",
         "android/graphene/frame-lanes-off.patch",
     ),
-    (
-        "frameworks/native",
-        "android/graphene/native-qpr2.patch",
-    ),
+    ("frameworks/native", "android/graphene/native-qpr2.patch"),
     (
         "",
         "android/init-compat/0001-droidloom-cell-namespace.patch",
@@ -497,10 +489,7 @@ const PATCHES: &[(&str, &str)] = &[
         "frameworks/base",
         "android/framework/0016-droidloom-keep-app-data.patch",
     ),
-    (
-        "libnativehelper",
-        "android/graphene/libnativehelper.patch",
-    ),
+    ("libnativehelper", "android/graphene/libnativehelper.patch"),
     (
         "frameworks/libs/native_bridge_support",
         "android/graphene/native-bridge-support.patch",
@@ -826,8 +815,8 @@ fn bootstrap(source: &Path, out: &Path) -> Result<()> {
     // Android 17 QPR2 replaced -trimpath with -src-root: Microfactory changes
     // to the source root and wants package paths relative to it.
     let relative = upstream.contains("\"src-root\"");
-    let code = upstream.replace("package microfactory", "package main")
-        + "\nfunc main() { Main() }\n";
+    let code =
+        upstream.replace("package microfactory", "package main") + "\nfunc main() { Main() }\n";
     write(&generated, code)?;
     for (binary, package) in [
         ("soong_ui", "android/soong/cmd/soong_ui"),
@@ -861,13 +850,11 @@ fn bootstrap(source: &Path, out: &Path) -> Result<()> {
             ("go.starlark.net", "external/starlark-go"),
             ("github.com/akrylysov/pogreb", "external/pogreb"),
         ] {
-            command
-                .arg("-pkg-path")
-                .arg(if relative {
-                    format!("{name}={path}")
-                } else {
-                    format!("{name}={}", source.join(path).display())
-                });
+            command.arg("-pkg-path").arg(if relative {
+                format!("{name}={path}")
+            } else {
+                format!("{name}={}", source.join(path).display())
+            });
         }
         command
             .arg(if relative { "-src-root" } else { "-trimpath" })
@@ -1036,7 +1023,10 @@ pub fn build_targets(
     // the sparse tree's substitutes below stand in for.
     let full_tree = source.join(".repo").exists();
     if full_tree {
-        eprintln!("Building against the complete checkout {}", source.display());
+        eprintln!(
+            "Building against the complete checkout {}",
+            source.display()
+        );
     } else {
         if !source.exists() {
             droidloom_source::materialize(&lock, &source_lock, source)?;
@@ -1122,7 +1112,11 @@ pub fn build_targets(
         // service and APEX are not part of the cell.
         "hardware/interfaces/wifi/netlinkinterceptor/aidl/default",
     ];
-    for relative in if full_tree { FULL_TREE_OMITTED } else { omitted } {
+    for relative in if full_tree {
+        FULL_TREE_OMITTED
+    } else {
+        omitted
+    } {
         if full_tree && !source.join(relative).is_dir() {
             return fail(format!("omitted source directory is absent: {relative}"));
         }
