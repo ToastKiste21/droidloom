@@ -53,6 +53,10 @@ encoding for unchanged entries. No extra persistent host daemon or
 compositor extension is needed. Inline replies and custom Android layouts are
 outside the current mapping.
 
+A notification or toast outside the limits, such as one with a tag of several
+kilobytes, is left out, and an earlier version of it is taken down. The others
+are not affected. Only a broken record or a wrong order ends the connection.
+
 A call or an alarm that rings has urgency 2 and the category `call.incoming` or
 `alarm.ringing`. `resident` and `transient` are false and it does not expire, so
 the desktop shows it until it is answered or taken back. It rings when the app

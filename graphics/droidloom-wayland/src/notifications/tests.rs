@@ -453,6 +453,29 @@ fn dbus_and_android_socket_lifecycle() {
                 },
             )
             .await;
+            // An update outside the limits takes the outdated card down, and
+            // the connection goes on.
+            let mut n = note("v7");
+            let post = |n: &Note| serde_json::json!({"type":"post","notification":n});
+            frame(&socket, post(&n)).await;
+            assert!(matches!(
+                timeout(rx.recv()).await.unwrap(),
+                Observed::Posted(201, 0, ..)
+            ));
+            n.version = "v8".into();
+            n.category = "\u{fc}".repeat(65);
+            frame(&socket, post(&n)).await;
+            assert!(matches!(
+                timeout(rx.recv()).await.unwrap(),
+                Observed::Closed(201)
+            ));
+            n.version = "v9".into();
+            n.category.clear();
+            snapshot(&socket, &[n]).await;
+            assert!(matches!(
+                timeout(rx.recv()).await.unwrap(),
+                Observed::Posted(202, 0, ..)
+            ));
         };
         future::race(
             async {
@@ -474,6 +497,7 @@ fn rejects_unbounded_or_invalid_frames() {
         snapshot: None,
         known: BTreeMap::new(),
         synced: false,
+        skipped: false,
     };
     assert!(
         peer.ingest(&((MAX_FRAME + 1) as u32).to_be_bytes())
@@ -508,6 +532,7 @@ fn deltas_require_sync_and_stale_removal_cannot_delete_newer_versions() {
         snapshot: None,
         known: BTreeMap::new(),
         synced: false,
+        skipped: false,
     };
     peer.ingest(&encoded(serde_json::json!({"type":"hello","abi":3})))
         .unwrap();
@@ -708,6 +733,7 @@ fn toasts_are_bounded_and_need_a_hello() {
         snapshot: None,
         known: BTreeMap::new(),
         synced: false,
+        skipped: false,
     };
     assert!(matches!(
         peer(true)
@@ -717,12 +743,75 @@ fn toasts_are_bounded_and_need_a_hello() {
         [Update::Toast(t)] if t.text == "Copied"
     ));
     assert!(peer(false).ingest(&toast("test.app", "Copied")).is_err());
-    // One that cannot be shown is lost, and the connection stays.
+    // One outside the limits is not shown, and the connection stays.
     for (package, text) in [
         ("test.app", ""),
-        ("test.app", "x".repeat(5000).as_str()),
+        ("test.app", &"x".repeat(5000)),
         ("test app/../x", "Copied"),
     ] {
-        assert!(peer(true).ingest(&toast(package, text)).unwrap().is_empty());
+        let mut peer = peer(true);
+        assert!(peer.ingest(&toast(package, text)).unwrap().is_empty());
+        assert_eq!(peer.ingest(&toast("test.app", "Copied")).unwrap().len(), 1);
     }
+}
+#[test]
+fn a_notification_outside_the_limits_costs_only_itself() {
+    let encoded = |value: serde_json::Value| {
+        let bytes = serde_json::to_vec(&value).unwrap();
+        [&(bytes.len() as u32).to_be_bytes()[..], &bytes].concat()
+    };
+    let post = |n: &Note| encoded(serde_json::json!({"type":"post","notification":n}));
+    let mut peer = Peer {
+        socket: Async::new(UnixStream::pair().unwrap().0).unwrap(),
+        buffer: vec![],
+        hello: false,
+        snapshot: None,
+        known: BTreeMap::new(),
+        synced: false,
+        skipped: false,
+    };
+    let mut bad = note("v1");
+    bad.key = format!("0|test.app|{}", "x".repeat(2048));
+    let mut good = note("v1");
+    // As long as SystemUI lets them get, and more bytes than characters.
+    good.category = "\u{fc}".repeat(64);
+    good.group = "\u{4e16}".repeat(512);
+    // Neither does it stand in for a hello or a snapshot.
+    assert!(peer.ingest(&post(&bad)).is_err());
+    peer.buffer.clear();
+    peer.ingest(&encoded(serde_json::json!({"type":"hello","abi":3})))
+        .unwrap();
+    assert!(peer.ingest(&post(&bad)).is_err());
+    peer.buffer.clear();
+    let mut set = encoded(serde_json::json!({"type":"begin"}));
+    set.extend(post(&bad));
+    set.extend(post(&good));
+    set.extend(encoded(serde_json::json!({"type":"end"})));
+    assert!(matches!(
+        peer.ingest(&set).unwrap().as_slice(),
+        [Update::Snapshot(notes)] if notes.len() == 1 && notes.contains_key(&good.key)
+    ));
+    // Later ones, and the removal of one the host never took.
+    assert!(peer.ingest(&post(&bad)).unwrap().is_empty());
+    assert!(
+        peer.ingest(&encoded(
+            serde_json::json!({"type":"remove","key":bad.key,"version":"v1"})
+        ))
+        .unwrap()
+        .is_empty()
+    );
+    // An update that cannot be shown retires the version that was.
+    good.version = "v2".into();
+    good.group.push('x');
+    assert!(matches!(
+        peer.ingest(&post(&good)).unwrap().as_slice(),
+        [Update::Remove { key, version }] if *key == good.key && version == "v1"
+    ));
+    assert!(peer.known.is_empty());
+    good.version = "v3".into();
+    good.group.clear();
+    assert!(matches!(
+        peer.ingest(&post(&good)).unwrap().as_slice(),
+        [Update::Post(n)] if n.version == "v3"
+    ));
 }

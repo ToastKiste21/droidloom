@@ -233,8 +233,9 @@ impl Note {
             && self.urgency <= 2
             && rgba_hex(&self.icon, 48)
             && rgba_hex(&self.large_icon, 96)
-            && self.group.len() <= 512
-            && self.category.len() <= 64
+            // SystemUI cuts these two after so many of Java's characters.
+            && self.group.encode_utf16().count() <= 512
+            && self.category.encode_utf16().count() <= 64
             && (-1..=100).contains(&self.progress)
             && [&self.group, &self.category]
                 .iter()
@@ -275,6 +276,8 @@ struct Peer {
     snapshot: Option<BTreeMap<String, Note>>,
     known: BTreeMap<String, String>,
     synced: bool,
+    /// Something was left out already, so the log has said it.
+    skipped: bool,
 }
 enum Update {
     Snapshot(BTreeMap<String, Note>),
@@ -284,6 +287,14 @@ enum Update {
     ToastHide,
 }
 impl Peer {
+    /// Apps choose what a record holds, so one outside the limits costs only
+    /// itself: without the connection no app's calls and alarms would arrive.
+    fn skip(&mut self, what: &str) {
+        if !self.skipped {
+            self.skipped = true;
+            eprintln!("Droidloom notifications: left out a {what} outside the limits");
+        }
+    }
     fn ingest(&mut self, bytes: &[u8]) -> Result<Vec<Update>> {
         self.buffer.extend_from_slice(bytes);
         let mut complete = vec![];
@@ -305,7 +316,22 @@ impl Peer {
                 Frame::Begin if self.hello && self.snapshot.is_none() => {
                     self.snapshot = Some(BTreeMap::new())
                 }
-                Frame::Post { notification: n } if self.hello && n.valid() => {
+                Frame::Post { notification: n }
+                    if self.hello && (self.snapshot.is_some() || self.synced) && !n.valid() =>
+                {
+                    self.skip("notification");
+                    // What it replaces is out of date. A snapshot without it
+                    // retires that one by itself.
+                    if self.snapshot.is_none()
+                        && let Some(version) = self.known.remove(&n.key)
+                    {
+                        complete.push(Update::Remove {
+                            key: n.key,
+                            version,
+                        });
+                    }
+                }
+                Frame::Post { notification: n } if self.hello => {
                     if let Some(snapshot) = self.snapshot.as_mut() {
                         if snapshot.len() >= MAX_ACTIVE
                             || snapshot.insert(n.key.clone(), n).is_some()
@@ -333,25 +359,20 @@ impl Peer {
                     self.synced = true;
                     complete.push(Update::Snapshot(snapshot));
                 }
+                // Of a notification left out, nothing is known here.
                 Frame::Remove { key, version }
-                    if self.hello
-                        && self.synced
-                        && self.snapshot.is_none()
-                        && !key.is_empty()
-                        && key.len() <= 2048
-                        && !version.is_empty()
-                        && version.len() <= 96 =>
+                    if self.hello && self.synced && self.snapshot.is_none() =>
                 {
                     if self.known.get(&key) == Some(&version) {
                         self.known.remove(&key);
                         complete.push(Update::Remove { key, version });
                     }
                 }
-                // An app chooses what it says: a toast that cannot be shown is
-                // lost, and the notifications go on.
                 Frame::Toast(toast) if self.hello => {
                     if toast.valid() {
                         complete.push(Update::Toast(toast));
+                    } else {
+                        self.skip("toast");
                     }
                 }
                 Frame::ToastHide if self.hello => complete.push(Update::ToastHide),
@@ -730,6 +751,7 @@ async fn serve(
                     snapshot: None,
                     known: BTreeMap::new(),
                     synced: false,
+                    skipped: false,
                 });
                 eprintln!("Droidloom notifications: Android connected");
             }
