@@ -93,6 +93,8 @@ fn note(version: &str) -> Note {
         icon: "7f".repeat(48 * 48 * 4),
         alert: true,
         transient: false,
+        ringing: None,
+        visibility: None,
         group: String::new(),
         summary: false,
         when: 1_700_000_000_000,
@@ -190,7 +192,7 @@ fn dbus_and_android_socket_lifecycle() {
             frame(&socket, serde_json::json!({"type":"hello","abi":3})).await;
             assert_eq!(
                 reply(&socket).await,
-                serde_json::json!({"type":"hello","abi":3})
+                serde_json::json!({"type":"hello","abi":3,"features":["ringing","visibility","toast"]})
             );
             snapshot(&socket, &[note("v1")]).await;
             match timeout(rx.recv()).await.unwrap() {
@@ -303,7 +305,7 @@ fn dbus_and_android_socket_lifecycle() {
             frame(&socket, serde_json::json!({"type":"hello","abi":3})).await;
             assert_eq!(
                 reply(&socket).await,
-                serde_json::json!({"type":"hello","abi":3})
+                serde_json::json!({"type":"hello","abi":3,"features":["ringing","visibility","toast"]})
             );
             snapshot(&socket, &[note("v4")]).await;
             quiet(&rx).await;
@@ -321,6 +323,60 @@ fn dbus_and_android_socket_lifecycle() {
                 timeout(rx.recv()).await.unwrap(),
                 Observed::Posted(103, 0, ..)
             ));
+            // A toast is up for its own time and touches no notification.
+            let toast = |text: &str, long: bool| {
+                serde_json::json!({"type":"toast","package":"test.app","app":"Test",
+                    "text":text,"long":long,"user":0,"component":"test.app/.Main"})
+            };
+            quiet(&rx).await;
+            let before = fs::read(&state).unwrap();
+            frame(&socket, toast("Copied", false)).await;
+            match timeout(rx.recv()).await.unwrap() {
+                Observed::Posted(104, 0, body, actions, hints, 2000) => {
+                    assert!(body.is_empty() && actions.is_empty());
+                    let hint = |name| <&str>::try_from(hints.get(name).unwrap()).unwrap();
+                    assert_eq!(hint("category"), "x-denial.toast");
+                    assert_eq!(hint("x-denial-visibility"), "secret");
+                    assert!(hint("desktop-entry").starts_with("droidloom-"));
+                    for name in ["transient", "suppress-sound"] {
+                        assert!(bool::try_from(hints.get(name).unwrap()).unwrap());
+                    }
+                }
+                other => panic!("{other:?}"),
+            }
+            // The next one takes its place, Android takes that one back once.
+            frame(&socket, toast("Copied again", true)).await;
+            assert!(matches!(
+                timeout(rx.recv()).await.unwrap(),
+                Observed::Posted(104, 104, _, _, _, 3500)
+            ));
+            frame(&socket, serde_json::json!({"type":"toast_hide"})).await;
+            assert!(matches!(
+                timeout(rx.recv()).await.unwrap(),
+                Observed::Closed(104)
+            ));
+            frame(&socket, serde_json::json!({"type":"toast_hide"})).await;
+            quiet(&rx).await;
+            // The desktop took one down by itself: nothing is left to hide.
+            frame(&socket, toast("Gone", false)).await;
+            assert!(matches!(
+                timeout(rx.recv()).await.unwrap(),
+                Observed::Posted(105, 0, ..)
+            ));
+            server
+                .emit_signal(
+                    None::<&str>,
+                    PATH,
+                    NAME,
+                    "NotificationClosed",
+                    &(105u32, 1u32),
+                )
+                .await
+                .unwrap();
+            async_io::Timer::after(Duration::from_millis(100)).await;
+            frame(&socket, serde_json::json!({"type":"toast_hide"})).await;
+            quiet(&rx).await;
+            assert_eq!(fs::read(&state).unwrap(), before);
             server.release_name(NAME).await.unwrap();
             let replacement = zbus::connection::Builder::address(address.trim())
                 .unwrap()
@@ -571,4 +627,101 @@ fn transient_notices_reach_the_host_as_transient() {
     let mut old = serde_json::to_value(note("v1")).unwrap();
     old.as_object_mut().unwrap().remove("transient");
     assert!(!serde_json::from_value::<Note>(old).unwrap().transient);
+}
+
+fn hint<'a>(hints: &'a HashMap<&'static str, Value<'_>>, name: &str) -> Option<&'a str> {
+    hints
+        .get(name)
+        .map(|value| <&str>::try_from(value).unwrap())
+}
+#[test]
+fn a_ringing_call_is_a_critical_banner_and_one_going_on_is_history() {
+    // As Android sends an incoming call: ongoing, not clearable, `call`.
+    let mut n = note("v1");
+    n.category = "call".into();
+    n.ongoing = true;
+    n.clearable = false;
+    n.ringing = Some(Ringing::Call);
+    let flag = |hints: &HashMap<&'static str, Value<'_>>, name: &str| {
+        bool::try_from(hints.get(name).unwrap()).unwrap()
+    };
+    let (_, hints) = notify_hints(&n, false);
+    assert_eq!(hint(&hints, "category"), Some("call.incoming"));
+    assert_eq!(u8::try_from(hints.get("urgency").unwrap()).unwrap(), 2);
+    assert!(!flag(&hints, "resident") && !flag(&hints, "transient"));
+    assert!(flag(&hints, "x-denial-alert"));
+    // An update while it rings leaves the banner as the user has it, and a
+    // desktop that comes back shows it again.
+    n.alert = false;
+    assert!(!flag(&notify_hints(&n, false).1, "x-denial-alert"));
+    assert!(flag(&notify_hints(&n, true).1, "x-denial-alert"));
+    n.ringing = Some(Ringing::Alarm);
+    assert_eq!(
+        hint(&notify_hints(&n, false).1, "category"),
+        Some("alarm.ringing")
+    );
+    // Taken, it goes on: the same notification without the ringing.
+    n.ringing = None;
+    let (_, hints) = notify_hints(&n, true);
+    assert_eq!(hint(&hints, "category"), Some("call"));
+    assert_eq!(u8::try_from(hints.get("urgency").unwrap()).unwrap(), 1);
+    assert!(flag(&hints, "resident") && !flag(&hints, "x-denial-alert"));
+}
+#[test]
+fn what_android_hides_on_its_lock_screen_reaches_the_host() {
+    let mut n = note("v1");
+    assert_eq!(
+        hint(&notify_hints(&n, false).1, "x-denial-visibility"),
+        None
+    );
+    for (visibility, name) in [
+        (Visibility::Private, "private"),
+        (Visibility::Secret, "secret"),
+    ] {
+        n.visibility = Some(visibility);
+        assert_eq!(
+            hint(&notify_hints(&n, false).1, "x-denial-visibility"),
+            Some(name)
+        );
+    }
+    // A value this host does not know is refused, never taken for public.
+    let mut unknown = serde_json::to_value(note("v1")).unwrap();
+    unknown["visibility"] = "hidden".into();
+    assert!(serde_json::from_value::<Note>(unknown).is_err());
+}
+#[test]
+fn toasts_are_bounded_and_need_a_hello() {
+    let toast = |package: &str, text: &str| {
+        let value = serde_json::json!({"type":"toast","package":package,"app":"Test",
+            "text":text,"long":false,"user":0,"component":""});
+        let bytes = serde_json::to_vec(&value).unwrap();
+        [&(bytes.len() as u32).to_be_bytes()[..], &bytes].concat()
+    };
+    let peer = |hello: bool| Peer {
+        socket: Async::new(UnixStream::pair().unwrap().0).unwrap(),
+        buffer: vec![],
+        hello,
+        snapshot: None,
+        known: BTreeMap::new(),
+        synced: false,
+    };
+    assert!(matches!(
+        peer(true)
+            .ingest(&toast("test.app", "Copied"))
+            .unwrap()
+            .as_slice(),
+        [Update::Toast(t)] if t.text == "Copied"
+    ));
+    assert!(peer(false).ingest(&toast("test.app", "Copied")).is_err());
+    assert!(peer(true).ingest(&toast("test.app", "")).is_err());
+    assert!(
+        peer(true)
+            .ingest(&toast("test.app", &"x".repeat(5000)))
+            .is_err()
+    );
+    assert!(
+        peer(true)
+            .ingest(&toast("test app/../x", "Copied"))
+            .is_err()
+    );
 }

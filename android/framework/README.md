@@ -42,8 +42,9 @@ in front. SystemUI starts the sensor at once, answers a match as confirmed and
 hands any error other than a rejected finger or a timeout to the app. A prompt
 with no sensor to use, such as a credential-only request, cancels without
 credential attestation. Quick
-settings tile requests return a negative result, and text toasts complete their
-hidden callback and release the framework token. Screenshot requests complete
+settings tile requests return a negative result, and a text toast goes
+to the desktop as a short notification; one the host does not take completes its
+hidden callback and releases the framework token at once. Screenshot requests complete
 without an image, media projection requests cancel, and shell/proto output file
 descriptors close. A cell with an Android credential is reported as locked until the
 framework verifies Droidloom's own; there is no credential-entry UI. Settings' own

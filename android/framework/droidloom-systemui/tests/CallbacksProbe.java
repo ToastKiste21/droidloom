@@ -16,7 +16,13 @@ public final class CallbacksProbe {
     }
     public static void main(String[] args) throws Exception {
         check(android.os.Process.myUid() == 2000, "Run as Android shell UID 2000");
-        StatusBarCallbacks callbacks = new StatusBarCallbacks();
+        StatusBarCallbacks callbacks = new StatusBarCallbacks(new StatusBarCallbacks.Toasts.Host() {
+            @Override public boolean showToast(int uid, String packageName, String text,
+                    boolean longer) {
+                return false;
+            }
+            @Override public void hideToast() {}
+        });
         int[] result = {-1};
         new BiometricCallbacks().showAuthenticationDialog(null, new IBiometricSysuiCallback.Default() {
             @Override public void onDialogDismissed(int reason, byte[] credential) {

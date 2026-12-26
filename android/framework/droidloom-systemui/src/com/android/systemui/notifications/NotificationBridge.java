@@ -13,8 +13,10 @@ import android.graphics.Canvas;
 import android.graphics.drawable.Drawable;
 import android.media.session.MediaSession;
 import com.android.droidloom.runtime.HostChannel;
+import com.android.systemui.StatusBarCallbacks;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.SystemProperties;
 import android.os.UserHandle;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
@@ -24,6 +26,7 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.PrintWriter;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -33,7 +36,8 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 /** Event-driven listener; PendingIntents stay inside Android and never cross the socket. */
-public final class NotificationBridge extends NotificationListenerService implements AutoCloseable {
+public final class NotificationBridge extends NotificationListenerService
+        implements AutoCloseable, StatusBarCallbacks.Toasts.Host {
     private static final String TAG = "DroidloomNotifications";
     private static final int MAX_ACTIVE = 256;
     /** The extra Droidloom's system server sets on a notice meant only as a banner. */
@@ -52,6 +56,10 @@ public final class NotificationBridge extends NotificationListenerService implem
     private long generation;
     private boolean dirty;
     private volatile boolean stopped, connected, listening;
+    // Toast records not sent yet, under `lock`: at most a hide and the latest show.
+    private final ArrayDeque<JSONObject> toasts = new ArrayDeque<>();
+    // Fields and records the host's hello named; an older host refuses them.
+    private volatile boolean hostRings, hostKnowsVisibility, hostShowsToasts;
     private volatile HostChannel socket;
     // A media notification whose session the host already holds as a player
     // stays in Android: the player is the host's card for it.
@@ -60,8 +68,38 @@ public final class NotificationBridge extends NotificationListenerService implem
         final StatusBarNotification sbn;
         final String version;
         final int importance;
-        Entry(StatusBarNotification sbn, String version, int importance) {
+        final String ringing, visibility;
+        Entry(StatusBarNotification sbn, String version, int importance, String ringing,
+                String visibility) {
             this.sbn = sbn; this.version = version; this.importance = importance;
+            this.ringing = ringing; this.visibility = visibility;
+        }
+    }
+    /** What Android's own SystemUI would do with a post, from its plain facts. */
+    static final class Rules {
+        /**
+         * "call" or "alarm" while one rings and wants the user at once, else "". Android
+         * marks it with a full-screen intent, or as an incoming CallStyle. A call going on
+         * has the same category, and neither. `quiet`: do not disturb holds it back.
+         */
+        static String ringing(String category, int callType, boolean fullScreen, int importance,
+                boolean quiet) {
+            if (quiet || importance < NotificationManager.IMPORTANCE_HIGH) return "";
+            if (callType == Notification.CallStyle.CALL_TYPE_INCOMING) return "call";
+            if (callType != Notification.CallStyle.CALL_TYPE_UNKNOWN || !fullScreen) return "";
+            if (Notification.CATEGORY_CALL.equals(category)) return "call";
+            return Notification.CATEGORY_ALARM.equals(category) ? "alarm" : "";
+        }
+        /**
+         * What the lock screen may show: "secret" nothing, "private" no content, "" all.
+         * Most apps leave VISIBILITY_PRIVATE, the default, so it counts only where the user
+         * hides content in Android, for everything or the channel: that is the override.
+         */
+        static String visibility(int app, int override) {
+            if (app == Notification.VISIBILITY_SECRET || override == Notification.VISIBILITY_SECRET)
+                return "secret";
+            return override == Notification.VISIBILITY_PRIVATE
+                    && app != Notification.VISIBILITY_PUBLIC ? "private" : "";
         }
     }
     public NotificationBridge(Context context) { this.context=context; main=new Handler(context.getMainLooper()); }
@@ -111,7 +149,15 @@ public final class NotificationBridge extends NotificationListenerService implem
         }
         boolean update=active.containsKey(sbn.getKey());
         if (!update && active.size()>=MAX_ACTIVE) { String oldest=active.keySet().iterator().next(); active.remove(oldest); alerting.remove(oldest); }
-        active.put(sbn.getKey(),new Entry(sbn,session+"-"+(++generation),importance));
+        Notification n=sbn.getNotification();
+        boolean quiet=ranked && (!rank.matchesInterruptionFilter() || (rank.getSuppressedVisualEffects()
+                & (NotificationManager.Policy.SUPPRESSED_EFFECT_PEEK
+                        | NotificationManager.Policy.SUPPRESSED_EFFECT_FULL_SCREEN_INTENT))!=0);
+        String ringing=n.isGroupSummary() ? "" : Rules.ringing(n.category,
+                n.extras.getInt(Notification.EXTRA_CALL_TYPE), n.fullScreenIntent!=null, importance, quiet);
+        String visibility=Rules.visibility(n.visibility,
+                ranked?rank.getLockscreenVisibilityOverride():Ranking.VISIBILITY_NO_OVERRIDE);
+        active.put(sbn.getKey(),new Entry(sbn,session+"-"+(++generation),importance,ringing,visibility));
         if (live && (transientNotice(sbn) || alerts(sbn,rank,ranked,importance,update))) alerting.add(sbn.getKey());
     }
     /** A notice from the system server that shows once as a banner and never stays in the list. */
@@ -139,6 +185,12 @@ public final class NotificationBridge extends NotificationListenerService implem
                 byte[] helloBytes=new byte[helloLength]; input.readFully(helloBytes);
                 JSONObject hello=new JSONObject(new String(helloBytes,StandardCharsets.UTF_8));
                 if(!"hello".equals(hello.optString("type")) || hello.optInt("abi")!=3) throw new IllegalArgumentException();
+                HashSet<String> features=new HashSet<>();
+                JSONArray named=hello.optJSONArray("features");
+                if(named!=null) for(int i=0;i<named.length();i++) features.add(named.optString(i));
+                hostRings=features.contains("ringing");
+                hostKnowsVisibility=features.contains("visibility");
+                synchronized(lock) { toasts.clear(); hostShowsToasts=features.contains("toast"); }
                 current.setSoTimeout(0);
                 connected=true;
                 Thread writer=new Thread(() -> writeSnapshots(current,out),"droidloom-notifications-out");
@@ -171,9 +223,15 @@ public final class NotificationBridge extends NotificationListenerService implem
             while(!stopped && connected) {
                 ArrayList<Entry> entries;
                 HashSet<String> alerts;
+                ArrayList<JSONObject> notices;
                 synchronized(lock) {
-                    while(!stopped && connected && (!dirty || !listening)) lock.wait();
+                    while(!stopped && connected && toasts.isEmpty() && (!dirty || !listening)) lock.wait();
                     if(stopped || !connected) return;
+                    notices=new ArrayList<>(toasts); toasts.clear();
+                }
+                for(JSONObject notice:notices) send(out,notice);
+                synchronized(lock) {
+                    if(!dirty || !listening) continue;
                     entries=new ArrayList<>(active.values()); dirty=false;
                     alerts=new HashSet<>(alerting); alerting.clear();
                 }
@@ -221,7 +279,7 @@ public final class NotificationBridge extends NotificationListenerService implem
         String component=component(sbn);
         JSONArray actions=new JSONArray();
         // Without a content intent, a tap still opens the app at its launcher activity.
-        if(n.contentIntent!=null || !component.isEmpty()) actions.put(new JSONObject().put("key","default").put("label","Open"));
+        if(n.contentIntent!=null || !component.isEmpty() || (!entry.ringing.isEmpty() && n.fullScreenIntent!=null)) actions.put(new JSONObject().put("key","default").put("label","Open"));
         if(n.actions!=null) for(int i=0;i<Math.min(n.actions.length,16);i++) {
             Notification.Action action=n.actions[i];
             // The standard D-Bus interface has no portable inline-reply field.
@@ -232,7 +290,7 @@ public final class NotificationBridge extends NotificationListenerService implem
         int progress=max>0 && !extras.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE)
                 ? (int)Math.max(0,Math.min(100,(long)value*100/max)) : -1;
         String label=context.getPackageManager().getApplicationLabel(context.getPackageManager().getApplicationInfo(sbn.getPackageName(),0)).toString();
-        return new JSONObject().put("key",sbn.getKey()).put("version",entry.version).put("package",sbn.getPackageName())
+        JSONObject note=new JSONObject().put("key",sbn.getKey()).put("version",entry.version).put("package",sbn.getPackageName())
                 .put("app",text(label,256)).put("title",title).put("body",body).put("actions",actions)
                 // Android HIGH requests a heads-up alert; it does not mean a critical
                 // desktop event that must remain visible until explicitly dismissed.
@@ -252,6 +310,36 @@ public final class NotificationBridge extends NotificationListenerService implem
                 .put("icon",component.isEmpty()?icon(sbn.getPackageName()):"")
                 .put("large_icon",largeIcon(n))
                 .put("messages",messages(extras));
+        if(hostRings && !entry.ringing.isEmpty()) note.put("ringing",entry.ringing);
+        if(hostKnowsVisibility && !entry.visibility.isEmpty()) note.put("visibility",entry.visibility);
+        return note;
+    }
+    /** A toast never waits for the host: it is shown now or not at all, and never on the lock screen. */
+    @Override public boolean showToast(int uid, String packageName, String text, boolean longer) {
+        if("1".equals(SystemProperties.get("sys.droidloom.host_locked"))) return false;
+        try {
+            String label=context.getPackageManager().getApplicationLabel(
+                    context.getPackageManager().getApplicationInfo(packageName,0)).toString();
+            Intent launch=context.getPackageManager().getLaunchIntentForPackage(packageName);
+            JSONObject toast=new JSONObject().put("type","toast").put("package",packageName)
+                    .put("app",text(label,256)).put("text",text(text,1024)).put("long",longer)
+                    .put("user",UserHandle.getUserId(uid)).put("component",
+                            launch==null || launch.getComponent()==null ? "" : launch.getComponent().flattenToString());
+            synchronized(lock) {
+                if(!connected || !hostShowsToasts) return false;
+                toasts.clear(); toasts.add(toast); lock.notifyAll();
+            }
+            return true;
+        } catch(Exception e) { return false; }
+    }
+    @Override public void hideToast() {
+        try {
+            JSONObject hide=new JSONObject().put("type","toast_hide");
+            synchronized(lock) {
+                if(!connected || !hostShowsToasts) return;
+                toasts.add(hide); lock.notifyAll();
+            }
+        } catch(org.json.JSONException impossible) { }
     }
     /** The launcher activity Droidloom's desktop entry for this package names, or "". */
     private String component(StatusBarNotification sbn) {
@@ -319,7 +407,7 @@ public final class NotificationBridge extends NotificationListenerService implem
             if(type.equals("dismiss")) { if(entry.sbn.isClearable()) cancelNotification(entry.sbn.getKey()); return; }
             if(!type.equals("action")) return;
             String action=message.getString("action"); PendingIntent intent=null;
-            if(action.equals("default")) intent=n.contentIntent;
+            if(action.equals("default")) intent=n.contentIntent!=null || entry.ringing.isEmpty() ? n.contentIntent : n.fullScreenIntent;
             else if(action.startsWith("action-") && n.actions!=null) {
                 int index=Integer.parseInt(action.substring(7));
                 if(index>=0 && index<n.actions.length && n.actions[index].getRemoteInputs()==null) intent=n.actions[index].actionIntent;

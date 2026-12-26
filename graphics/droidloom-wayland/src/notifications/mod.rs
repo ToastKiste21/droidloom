@@ -25,6 +25,10 @@ const PATH: &str = "/org/freedesktop/Notifications";
 // Room for a 96 px large icon in hex next to the longest texts.
 const MAX_FRAME: usize = 262144;
 const MAX_ACTIVE: usize = 256;
+/// What Android may send beyond ABI 3's first fields, named in the host's
+/// hello. An Android that does not know them ignores the list, and a host
+/// that does not name them is sent none, so either side may be the older one.
+const FEATURES: [&str; 3] = ["ringing", "visibility", "toast"];
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub struct Bridge {
@@ -119,6 +123,12 @@ struct Note {
     /// Droidloom SystemUI builds do not send it.
     #[serde(default)]
     transient: bool,
+    /// What rings and wants the user at once: a call, an alarm or nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ringing: Option<Ringing>,
+    /// What Android would hide on its lock screen; nothing when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    visibility: Option<Visibility>,
     /// Android's group key; empty when the notification is not grouped.
     group: String,
     summary: bool,
@@ -135,11 +145,74 @@ struct Note {
     /// The last MessagingStyle messages, oldest first.
     messages: Vec<ChatMessage>,
 }
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Ringing {
+    Call,
+    Alarm,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Visibility {
+    /// That there is one, not what it says.
+    Private,
+    /// Not even that.
+    Secret,
+}
+/// A text toast: a few words an app shows for a moment. It is no
+/// notification: no key, no state on disk, no history, and never on a lock
+/// screen. Android shows one at a time.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Toast {
+    package: String,
+    app: String,
+    text: String,
+    long: bool,
+    user: u32,
+    component: String,
+}
+impl Toast {
+    fn valid(&self) -> bool {
+        valid_component(&self.package, &self.component)
+            && self.app.len() <= 1024
+            && !self.text.is_empty()
+            && self.text.len() <= 4096
+            && !self.app.contains('\0')
+            && !self.text.contains('\0')
+    }
+    /// How long Android shows it, in milliseconds.
+    fn duration(&self) -> i32 {
+        if self.long { 3500 } else { 2000 }
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct ChatMessage {
     sender: String,
     text: String,
+}
+/// An Android package name, and nothing or one of its activities.
+fn valid_component(package: &str, component: &str) -> bool {
+    package.len() <= 256
+        && package
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
+        && (component.is_empty()
+            || (component.len() <= 511
+                && !component.contains('\0')
+                && component
+                    .strip_prefix(package)
+                    .is_some_and(|class| class.len() > 1 && class.starts_with('/'))))
+}
+/// The desktop entry of an Android activity; None without one.
+fn desktop_entry(user: u32, component: &str) -> Option<String> {
+    (!component.is_empty()).then(|| {
+        format!(
+            "droidloom-{}",
+            droidloom_contracts::applications::application_id(user, component)
+        )
+    })
 }
 fn rgba_hex(hex: &str, size: usize) -> bool {
     hex.is_empty() || (hex.len() == size * size * 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -150,11 +223,7 @@ impl Note {
             && self.key.len() <= 2048
             && !self.version.is_empty()
             && self.version.len() <= 96
-            && self.package.len() <= 256
-            && self
-                .package
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
+            && valid_component(&self.package, &self.component)
             && self.app.len() <= 1024
             && self.title.len() <= 8192
             && self.body.len() <= 32768
@@ -167,13 +236,7 @@ impl Note {
             && self.group.len() <= 512
             && self.category.len() <= 64
             && (-1..=100).contains(&self.progress)
-            && (self.component.is_empty()
-                || (self.component.len() <= 511
-                    && self
-                        .component
-                        .strip_prefix(&self.package)
-                        .is_some_and(|class| class.len() > 1 && class.starts_with('/'))))
-            && [&self.group, &self.category, &self.component]
+            && [&self.group, &self.category]
                 .iter()
                 .all(|s| !s.contains('\0'))
             && self.messages.len() <= 5
@@ -202,6 +265,8 @@ enum Frame {
     Post { notification: Note },
     Remove { key: String, version: String },
     End,
+    Toast(Toast),
+    ToastHide,
 }
 struct Peer {
     socket: Async<UnixStream>,
@@ -215,6 +280,8 @@ enum Update {
     Snapshot(BTreeMap<String, Note>),
     Post(Note),
     Remove { key: String, version: String },
+    Toast(Toast),
+    ToastHide,
 }
 impl Peer {
     fn ingest(&mut self, bytes: &[u8]) -> Result<Vec<Update>> {
@@ -280,6 +347,10 @@ impl Peer {
                         complete.push(Update::Remove { key, version });
                     }
                 }
+                Frame::Toast(toast) if self.hello && toast.valid() => {
+                    complete.push(Update::Toast(toast));
+                }
+                Frame::ToastHide if self.hello => complete.push(Update::ToastHide),
                 _ => return Err("invalid notification sequence".into()),
             }
         }
@@ -386,6 +457,38 @@ impl Desktop<'_> {
             )
             .await
     }
+    /// Shows a toast in place of the one with ID `replaces`, if that is up.
+    async fn toast(&self, toast: &Toast, replaces: u32) -> zbus::Result<u32> {
+        let mut hints: HashMap<&str, Value<'_>> = HashMap::from([
+            ("category", Value::from("x-denial.toast")),
+            ("transient", Value::from(true)),
+            ("suppress-sound", Value::from(true)),
+            ("urgency", Value::from(1u8)),
+            // It can hold a code, as any notification an app wants kept off
+            // the lock screen.
+            ("x-denial-visibility", Value::from("secret")),
+        ]);
+        if let Some(entry) = desktop_entry(toast.user, &toast.component) {
+            hints.insert("desktop-entry", Value::from(entry));
+        }
+        let actions: [&str; 0] = [];
+        // The text is the summary: every desktop shows that one, as plain text.
+        self.proxy
+            .call(
+                "Notify",
+                &(
+                    &toast.app,
+                    replaces,
+                    "",
+                    &toast.text,
+                    "",
+                    &actions[..],
+                    hints,
+                    toast.duration(),
+                ),
+            )
+            .await
+    }
     async fn close(&self, id: u32) {
         let _: zbus::Result<()> = self.proxy.call("CloseNotification", &(id,)).await;
     }
@@ -394,19 +497,29 @@ impl Desktop<'_> {
 /// entry names the icon when Android named a launcher activity.
 fn notify_hints(n: &Note, quiet: bool) -> (&'static str, HashMap<&'static str, Value<'_>>) {
     let mut hints: HashMap<&'static str, Value<'_>> = HashMap::new();
-    hints.insert("urgency", Value::from(n.urgency));
-    hints.insert("resident", Value::from(n.ongoing));
+    // A desktop shows a critical one until it is answered or taken back, over
+    // everything, which only a call or an alarm that rings is worth. `resident`
+    // would send it to the history unseen: Android marks calls as ongoing.
+    let ringing = n.ringing.is_some();
+    hints.insert("urgency", Value::from(if ringing { 2 } else { n.urgency }));
+    hints.insert("resident", Value::from(n.ongoing && !ringing));
     hints.insert("x-denial-clearable", Value::from(n.clearable));
     // Android retains sound policy, including channel preferences and DND.
     hints.insert("suppress-sound", Value::from(true));
-    hints.insert("x-denial-alert", Value::from(n.alert && !quiet));
-    hints.insert("transient", Value::from(n.transient));
-    let desktop_entry = (!n.component.is_empty()).then(|| {
-        format!(
-            "droidloom-{}",
-            droidloom_contracts::applications::application_id(n.user, &n.component)
-        )
-    });
+    // What still rings when the desktop comes back is worth a banner again.
+    let alert = if quiet { ringing } else { n.alert };
+    hints.insert("x-denial-alert", Value::from(alert));
+    hints.insert("transient", Value::from(n.transient && !ringing));
+    if let Some(visibility) = n.visibility {
+        hints.insert(
+            "x-denial-visibility",
+            Value::from(match visibility {
+                Visibility::Private => "private",
+                Visibility::Secret => "secret",
+            }),
+        );
+    }
+    let desktop_entry = desktop_entry(n.user, &n.component);
     if let Some(entry) = &desktop_entry {
         hints.insert("desktop-entry", Value::from(entry.clone()));
     }
@@ -427,8 +540,13 @@ fn notify_hints(n: &Note, quiet: bool) -> (&'static str, HashMap<&'static str, V
     if n.progress >= 0 {
         hints.insert("value", Value::from(n.progress));
     }
-    if !n.category.is_empty() {
-        hints.insert("category", Value::from(n.category.as_str()));
+    let category = match n.ringing {
+        Some(Ringing::Call) => "call.incoming",
+        Some(Ringing::Alarm) => "alarm.ringing",
+        None => n.category.as_str(),
+    };
+    if !category.is_empty() {
+        hints.insert("category", Value::from(category));
     }
     if !n.group.is_empty() {
         hints.insert("x-denial-group", Value::from(n.group.as_str()));
@@ -579,6 +697,9 @@ async fn serve(
     let mut peer: Option<Peer> = None;
     // Denial emits ActivationToken right before ActionInvoked for one tap.
     let mut activation: Option<(u32, String)> = None;
+    // The toast that is up. It lives in no state: a restart forgets it, and
+    // the desktop takes it down by itself.
+    let mut toast_id: Option<u32> = None;
     loop {
         let event = future::race(
             future::race(
@@ -614,7 +735,9 @@ async fn serve(
                             if peer
                                 .as_ref()
                                 .unwrap()
-                                .send(serde_json::json!({"type":"hello","abi":3}))
+                                .send(
+                                    serde_json::json!({"type":"hello","abi":3,"features":FEATURES}),
+                                )
                                 .await
                                 .is_err()
                             {
@@ -622,7 +745,9 @@ async fn serve(
                                 continue;
                             }
                         }
-                        let changed = !snapshots.is_empty();
+                        let changed = snapshots
+                            .iter()
+                            .any(|update| !matches!(update, Update::Toast(_) | Update::ToastHide));
                         for update in snapshots {
                             match update {
                                 Update::Snapshot(snapshot) => {
@@ -631,6 +756,18 @@ async fn serve(
                                 Update::Post(note) => {
                                     upsert(&mut state, note.key.clone(), note, &desktop, false)
                                         .await?
+                                }
+                                // Without a desktop, or when it refuses, the
+                                // toast is lost and nothing else.
+                                Update::Toast(toast) if !state.owner.is_empty() => {
+                                    toast_id =
+                                        desktop.toast(&toast, toast_id.unwrap_or(0)).await.ok();
+                                }
+                                Update::Toast(_) => {}
+                                Update::ToastHide => {
+                                    if let Some(id) = toast_id.take() {
+                                        desktop.close(id).await;
+                                    }
                                 }
                                 Update::Remove { key, version } => {
                                     if state
@@ -666,6 +803,7 @@ async fn serve(
                     continue;
                 }
                 state.owner(owner);
+                toast_id = None;
                 desktop.capabilities = if state.owner.is_empty() {
                     vec![]
                 } else {
@@ -720,6 +858,10 @@ async fn serve(
                     }
                     Some("NotificationClosed") => {
                         let (id, reason): (u32, u32) = message.body().deserialize()?;
+                        if toast_id == Some(id) {
+                            toast_id = None;
+                            continue;
+                        }
                         if let Some(record) = state.records.values_mut().find(|r| r.id == Some(id))
                         {
                             record.id = None;

@@ -53,6 +53,30 @@ encoding for unchanged entries. No extra persistent host daemon or
 compositor extension is needed. Inline replies and custom Android layouts are
 outside the current mapping.
 
+A call or an alarm that rings has urgency 2 and the category `call.incoming` or
+`alarm.ringing`. `resident` and `transient` are false and it does not expire, so
+the desktop shows it until it is answered or taken back. It rings when the app
+posted it with a high importance and either as an incoming `CallStyle` or with a
+full-screen intent, and Android's do not disturb lets it through. A call that
+goes on is an ordinary resident notification again, with the category `call`.
+
+`x-denial-visibility` (string) says what Android would hide on its lock screen:
+
+- `secret`: the notification must not appear there at all. The app or the
+  notification channel asks for it (`VISIBILITY_SECRET`).
+- `private`: that there is one may appear, its title, text and image may not.
+  The user hides content on the lock screen in Android, for all or the channel.
+
+Without the hint Android sets no limit of its own. Most apps leave Android's
+default, `VISIBILITY_PRIVATE`; it counts only once the user hides content. The
+desktop decides what its lock screen shows and may always show less.
+
+A text toast (`Toast.makeText`) is a notification with the category
+`x-denial.toast`: the text is the summary, `transient` and `suppress-sound` are
+true, `x-denial-visibility` is `secret`, and it expires after 2 or 3.5 seconds,
+as on Android. The next one takes its place. While the host is locked Android
+shows none. Toasts are kept in no state file and no log.
+
 ## Suspend
 
 On a computer only Android alarm clocks (`AlarmManager.setAlarmClock`) wake the
