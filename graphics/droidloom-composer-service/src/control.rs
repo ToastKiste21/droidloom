@@ -11,8 +11,8 @@ use droidloom_composer_aidl::service::ComposerLifecycle;
 use droidloom_denial_ipc::{SeqPacket, SeqPacketListener};
 use droidloom_denial_protocol::TaskObjectId;
 use droidloom_task_control::{
-    decode_request, encode_response, ControlErrorCode, ControlRequest, ControlResponse,
-    CommandQueue, TaskAction, TaskCommand, PROTOCOL_MAJOR, PROTOCOL_MINOR,
+    CommandQueue, ControlErrorCode, ControlRequest, ControlResponse, PROTOCOL_MAJOR,
+    PROTOCOL_MINOR, TaskAction, TaskCommand, decode_request, encode_response,
 };
 
 const AID_ROOT: u32 = 0;
@@ -152,9 +152,10 @@ impl TaskCoordinator {
     /// Removal keeps only release events alive until the final host frame drains.
     pub fn is_removing(&self, object: TaskObjectId) -> bool {
         self.state.0.lock().is_ok_and(|state| {
-            state.registry.get(object).is_ok_and(|registration| {
-                registration.phase == TaskRegistrationPhase::Removing
-            })
+            state
+                .registry
+                .get(object)
+                .is_ok_and(|registration| registration.phase == TaskRegistrationPhase::Removing)
         })
     }
 
@@ -288,18 +289,32 @@ impl TaskCoordinator {
 
     /// Remove exactly one direct task after SurfaceFlinger observes that
     /// WindowManager destroyed its layer subtree.
-    pub fn retire_direct_task(&self, task: TaskId, expected_display: DisplayId) -> Result<(), String> {
+    pub fn retire_direct_task(
+        &self,
+        task: TaskId,
+        expected_display: DisplayId,
+    ) -> Result<(), String> {
         let _operation = self
             .operation_gate
             .lock()
             .map_err(|_| "task-control operation lock is poisoned".to_owned())?;
         let object = {
-            let state = self.state.0.lock()
+            let state = self
+                .state
+                .0
+                .lock()
                 .map_err(|_| "task-control state lock is poisoned".to_owned())?;
-            let Some(object) = state.direct_tasks.get(&task).copied() else { return Ok(()); };
-            let registration = state.registry.get(object).map_err(|error| error.to_string())?;
+            let Some(object) = state.direct_tasks.get(&task).copied() else {
+                return Ok(());
+            };
+            let registration = state
+                .registry
+                .get(object)
+                .map_err(|error| error.to_string())?;
             // An old SF connection must never retire a reused numeric task ID.
-            if registration.reservation.display != expected_display { return Ok(()); }
+            if registration.reservation.display != expected_display {
+                return Ok(());
+            }
             object
         };
         self.remove_internal(object)
@@ -449,6 +464,7 @@ impl TaskCoordinator {
                 keep_screen_on,
                 parent,
                 fullscreen,
+                backgrounded,
             } => self.register_direct(
                 request_id,
                 package,
@@ -460,6 +476,7 @@ impl TaskCoordinator {
                     keep_screen_on,
                     parent: (parent != 0).then_some(TaskId(parent)),
                     fullscreen,
+                    backgrounded,
                 }),
             ),
             ControlRequest::Remove { request_id, object } => {
@@ -578,7 +595,10 @@ impl TaskCoordinator {
         if orphans.is_empty() {
             return Ok(());
         }
-        eprintln!("Droidloom framework restarted: retiring {} tasks", orphans.len());
+        eprintln!(
+            "Droidloom framework restarted: retiring {} tasks",
+            orphans.len()
+        );
         let coordinator = self.clone();
         std::thread::Builder::new()
             .name("droidloom-orphans".to_owned())
@@ -593,7 +613,9 @@ impl TaskCoordinator {
         let deadline = Instant::now() + ORPHAN_RELEASE_TIMEOUT;
         loop {
             orphans.retain(|object| {
-                let Ok(_operation) = self.operation_gate.lock() else { return true };
+                let Ok(_operation) = self.operation_gate.lock() else {
+                    return true;
+                };
                 let retired = self
                     .state
                     .0
@@ -606,9 +628,11 @@ impl TaskCoordinator {
             }
             if Instant::now() >= deadline {
                 for object in &orphans {
-                    let error = self.operation_gate.lock().ok().and_then(|_operation| {
-                        self.remove_internal(*object).err()
-                    });
+                    let error = self
+                        .operation_gate
+                        .lock()
+                        .ok()
+                        .and_then(|_operation| self.remove_internal(*object).err());
                     if let Some((code, message)) = error {
                         eprintln!(
                             "Droidloom could not retire task object {} ({code:?}): {message}",
@@ -719,10 +743,19 @@ impl TaskCoordinator {
         let (object, display) = self
             .register_direct_task(task, package, android_display, incarnation)
             .map_err(backend)?;
-        if let Ok((_, input_display, input_incarnation)) = self.direct_task_route_for_object(object) {
-            self.sink.socket().send_android(&droidloom_denial_protocol::AndroidMessage::BindInputRoute {
-                object, display: input_display, incarnation: input_incarnation,
-            }, &[]).map_err(|error| backend(error.to_string()))?;
+        if let Ok((_, input_display, input_incarnation)) = self.direct_task_route_for_object(object)
+        {
+            self.sink
+                .socket()
+                .send_android(
+                    &droidloom_denial_protocol::AndroidMessage::BindInputRoute {
+                        object,
+                        display: input_display,
+                        incarnation: input_incarnation,
+                    },
+                    &[],
+                )
+                .map_err(|error| backend(error.to_string()))?;
         }
         if let Some(framework) = framework {
             self.sink
@@ -730,16 +763,23 @@ impl TaskCoordinator {
                 .map_err(|error| backend(error.to_string()))?;
             // A parent Droidloom never published, such as Android's home,
             // is no parent to the host.
-            let parent = framework.parent.and_then(|parent| self.direct_task_object(parent));
+            let parent = framework
+                .parent
+                .and_then(|parent| self.direct_task_object(parent));
             self.sink
                 .set_parent(display, parent)
                 .map_err(|error| backend(error.to_string()))?;
             self.sink
                 .set_fullscreen(display, framework.fullscreen)
                 .map_err(|error| backend(error.to_string()))?;
+            self.sink
+                .set_backgrounded(display, framework.backgrounded)
+                .map_err(|error| backend(error.to_string()))?;
         }
         if activate {
-            self.sink.request_activation(display).map_err(|error| backend(error.to_string()))?;
+            self.sink
+                .request_activation(display)
+                .map_err(|error| backend(error.to_string()))?;
         }
         Ok(ControlResponse::Bound {
             request_id,
@@ -781,7 +821,9 @@ impl TaskCoordinator {
                         .direct_android_displays
                         .insert(registration.object, android_display);
                     if let Some(incarnation) = incarnation {
-                        state.direct_incarnations.insert(registration.object, incarnation);
+                        state
+                            .direct_incarnations
+                            .insert(registration.object, incarnation);
                     }
                 }
                 registration
@@ -1012,8 +1054,12 @@ impl TaskCoordinator {
     }
 
     fn remove_internal(&self, object: TaskObjectId) -> Result<(), ControlFailure> {
-        self.commands.0.lock().map_err(|_| backend("task command queue poisoned"))?
-            .queue.discard(object.0);
+        self.commands
+            .0
+            .lock()
+            .map_err(|_| backend("task command queue poisoned"))?
+            .queue
+            .discard(object.0);
         let registration = {
             let mut state = self
                 .state
@@ -1028,7 +1074,9 @@ impl TaskCoordinator {
                     .map_err(control_error)?;
                 state.direct_android_displays.remove(&object);
                 state.direct_incarnations.remove(&object);
-                state.direct_tasks.retain(|_, owned_object| *owned_object != object);
+                state
+                    .direct_tasks
+                    .retain(|_, owned_object| *owned_object != object);
                 state.retired.insert(object);
                 return Ok(());
             }
@@ -1092,6 +1140,8 @@ struct FrameworkState {
     parent: Option<TaskId>,
     /// Its window asked to hide the status bar.
     fullscreen: bool,
+    /// It left the front by itself.
+    backgrounded: bool,
 }
 
 fn control_error(error: impl std::fmt::Display) -> ControlFailure {

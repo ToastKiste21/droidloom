@@ -20,7 +20,7 @@ pub const MAGIC: [u8; 4] = *b"DLOM";
 /// Protocol major implemented by this crate.
 pub const PROTOCOL_MAJOR: u16 = 1;
 /// Protocol minor implemented by this crate.
-pub const PROTOCOL_MINOR: u16 = 15;
+pub const PROTOCOL_MINOR: u16 = 16;
 /// Wire version retained by existing records, including initial negotiation.
 pub const BASE_PROTOCOL_MINOR: u16 = 3;
 /// Wire version introducing task activation.
@@ -89,6 +89,8 @@ pub mod capability {
     /// The host names the refresh rates a task's output switches between
     /// without a modeset, and follows the task's `SetFrameRate`.
     pub const REFRESH_RATES: u64 = 1 << 19;
+    /// Android tells the host when a shown task left for its own background.
+    pub const TASK_BACKGROUNDED: u64 = 1 << 20;
 
     /// Capabilities required for every protocol-v1 session.
     pub const REQUIRED_V1: u64 = TASK_WINDOWS
@@ -296,6 +298,15 @@ pub enum AndroidMessage {
         object: TaskObjectId,
         /// Whether the task asks to be shown fullscreen.
         fullscreen: bool,
+    },
+    /// The task left the front by itself, as `moveTaskToBack` does, and draws
+    /// no more: the host minimizes its window. False once it is back.
+    /// Requires negotiated `TASK_BACKGROUNDED`.
+    SetBackgrounded {
+        /// Owning task.
+        object: TaskObjectId,
+        /// Whether the task went to the background by itself.
+        backgrounded: bool,
     },
     /// Answer a host liveness probe.
     Pong {
@@ -1289,6 +1300,7 @@ const OP_REQUEST_RENDER_TARGETS: u16 = 0x0011;
 const OP_SET_KEEP_SCREEN_ON: u16 = 0x0012;
 const OP_SET_PARENT: u16 = 0x0013;
 const OP_SET_FULLSCREEN: u16 = 0x0014;
+const OP_SET_BACKGROUNDED: u16 = 0x0015;
 
 const OP_SERVER_HELLO: u16 = 0x8001;
 const OP_FORMAT_FEEDBACK: u16 = 0x8002;
@@ -1510,6 +1522,13 @@ pub fn encode_android(message: &AndroidMessage) -> Result<EncodedPacket, WireErr
         AndroidMessage::SetFullscreen { object, fullscreen } => {
             payload.u32(u32::from(*fullscreen));
             (OP_SET_FULLSCREEN, valid_object(*object)?, Vec::new())
+        }
+        AndroidMessage::SetBackgrounded {
+            object,
+            backgrounded,
+        } => {
+            payload.u32(u32::from(*backgrounded));
+            (OP_SET_BACKGROUNDED, valid_object(*object)?, Vec::new())
         }
         AndroidMessage::Pong { cookie } => {
             payload.u64(*cookie);
@@ -1778,6 +1797,26 @@ pub fn decode_android(
             };
             (
                 AndroidMessage::SetFullscreen { object, fullscreen },
+                Vec::new(),
+            )
+        }
+        OP_SET_BACKGROUNDED => {
+            valid_object(object)?;
+            let backgrounded = match payload.u32()? {
+                0 => false,
+                1 => true,
+                value => {
+                    return Err(WireError::InvalidEnum {
+                        field: "backgrounded",
+                        value: u64::from(value),
+                    });
+                }
+            };
+            (
+                AndroidMessage::SetBackgrounded {
+                    object,
+                    backgrounded,
+                },
                 Vec::new(),
             )
         }
@@ -2508,6 +2547,7 @@ fn finish_packet(
         OP_SET_FULLSCREEN => 13,
         OP_KEYBOARD_INSET => 14,
         OP_REFRESH_RATES => 15,
+        OP_SET_BACKGROUNDED => 16,
         _ => BASE_PROTOCOL_MINOR,
     };
     bytes.extend_from_slice(&minor.to_le_bytes());
@@ -3100,6 +3140,14 @@ mod tests {
             AndroidMessage::SetFullscreen {
                 object: OBJECT,
                 fullscreen: false,
+            },
+            AndroidMessage::SetBackgrounded {
+                object: OBJECT,
+                backgrounded: true,
+            },
+            AndroidMessage::SetBackgrounded {
+                object: OBJECT,
+                backgrounded: false,
             },
             AndroidMessage::Pong { cookie: 99 },
         ] {

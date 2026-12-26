@@ -289,7 +289,7 @@ When testing over an older installation, also build and activate the matching
 required capabilities, including display power; a stale presenter can reject
 the rebuilt Composer before Android boots. Restart Droidloom after selecting
 the matching components.
-Bundle checks require `DROIDLOOM_TASK_BACKEND_ABI=5;` in services, InputFlinger,
+Bundle checks require `DROIDLOOM_TASK_BACKEND_ABI=6;` in services, InputFlinger,
 the launch client and Composer. Runtime acceptance must cover cold/reused
 launches, aliases/trampolines, permission/authentication handoffs, Play Store
 Open, deep links, shares, task removal/reuse and Composer reconnects. Unit and
@@ -374,6 +374,12 @@ callback order. The startup gate has a host Java regression test:
 javac -d .work/framework-startup-tests android/framework/droidloom-window-policy/java/com/android/server/wm/DroidloomFrameworkStartup.java android/framework/droidloom-window-policy/tests/com/android/server/wm/FrameworkStartupTest.java
 java -cp .work/framework-startup-tests com.android.server.wm.FrameworkStartupTest
 ```
+
+`TaskBackgroundTest`, `ToastsTest` and `RulesTest` check on a JVM which tasks have
+left for the background, that every toast ends once, and what counts as ringing or
+hidden. They run against the built classes of `services` and `DroidloomSystemUI`,
+compile against the framework's header jar and use
+`droidloom-systemui/tests/rules/stubs` in place of the framework.
 
 The local x86_64 build passed boot/readiness, mounted/running byte comparisons,
 native RPC validation, direct catalog descriptor ownership, a 26-icon batch and

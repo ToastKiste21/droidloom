@@ -40,12 +40,12 @@ fn main() {
         .expect("input compatibility marker is ASCII");
     if std::env::args().any(|arg| arg == "--compatibility") {
         println!(
-            "{compatibility} DROIDLOOM_TASK_BACKEND_ABI=5; DROIDLOOM_DIRECT_INPUT_ABI=1; DROIDLOOM_NATIVE_INPUT_ABI=2;"
+            "{compatibility} DROIDLOOM_TASK_BACKEND_ABI=6; DROIDLOOM_DIRECT_INPUT_ABI=1; DROIDLOOM_NATIVE_INPUT_ABI=2;"
         );
         return;
     }
     eprintln!(
-        "Droidloom Composer {compatibility} DROIDLOOM_TASK_BACKEND_ABI=5; DROIDLOOM_DIRECT_INPUT_ABI=1; DROIDLOOM_NATIVE_INPUT_ABI=2;"
+        "Droidloom Composer {compatibility} DROIDLOOM_TASK_BACKEND_ABI=6; DROIDLOOM_DIRECT_INPUT_ABI=1; DROIDLOOM_NATIVE_INPUT_ABI=2;"
     );
     if let Err(error) = run() {
         eprintln!("Droidloom Composer fatal: {error}");
@@ -76,7 +76,8 @@ fn run() -> Result<(), String> {
         .with_keep_screen_on(capabilities & capability::KEEP_SCREEN_ON != 0)
         .with_task_parents(capabilities & capability::TASK_PARENTS != 0)
         .with_task_fullscreen(capabilities & capability::TASK_FULLSCREEN != 0)
-        .with_refresh_rates(capabilities & capability::REFRESH_RATES != 0);
+        .with_refresh_rates(capabilities & capability::REFRESH_RATES != 0)
+        .with_task_backgrounded(capabilities & capability::TASK_BACKGROUNDED != 0);
     let session: SharedSession = Arc::new(Mutex::new(Session::default()));
     let factory_sink = sink.clone();
     let rate_sink = sink.clone();
@@ -188,7 +189,8 @@ fn handshake(socket: &ProtocolSocket) -> Result<u64, String> {
                     | capability::TASK_PARENTS
                     | capability::TASK_FULLSCREEN
                     | capability::TASK_KEYBOARD_INSET
-                    | capability::REFRESH_RATES,
+                    | capability::REFRESH_RATES
+                    | capability::TASK_BACKGROUNDED,
             },
             &[],
         )
@@ -454,7 +456,11 @@ fn dispatch_event(
                 // repeats, so every report is mirrored without local state.
                 let hidden = visibility == Visibility::Hidden;
                 let focus = (focused && !hidden).then_some(TaskAction::Focus);
-                let show = if hidden { TaskAction::Hide } else { TaskAction::Show };
+                let show = if hidden {
+                    TaskAction::Hide
+                } else {
+                    TaskAction::Show
+                };
                 for action in std::iter::once(show).chain(focus) {
                     if let Err(error) = coordinator.queue_window_command(object, action) {
                         eprintln!(

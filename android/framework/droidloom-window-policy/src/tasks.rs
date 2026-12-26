@@ -28,6 +28,8 @@ pub struct Task {
     pub parent: u64,
     /// The task's window asked to hide the status bar.
     pub fullscreen: bool,
+    /// The task left the front by itself; the host did not hide it.
+    pub backgrounded: bool,
 }
 
 impl Task {
@@ -357,6 +359,7 @@ impl Backend {
             keep_screen_on: task.keep_screen_on,
             parent: task.parent,
             fullscreen: task.fullscreen,
+            backgrounded: task.backgrounded,
         })? {
             ControlResponse::Bound {
                 request_id: actual,
@@ -455,7 +458,7 @@ mod tests {
         socket
     }
     fn register(socket: &SeqPacket, object: u64, expected_activation: bool) {
-        register_state(socket, object, expected_activation, false, 0, false);
+        register_state(socket, object, expected_activation, false, 0, false, false);
     }
     fn register_state(
         socket: &SeqPacket,
@@ -464,6 +467,7 @@ mod tests {
         expected_keep_screen_on: bool,
         expected_parent: u64,
         expected_fullscreen: bool,
+        expected_backgrounded: bool,
     ) {
         let ControlRequest::PublishFramework {
             request_id,
@@ -475,6 +479,7 @@ mod tests {
             keep_screen_on,
             parent,
             fullscreen,
+            backgrounded,
         } = receive(socket)
         else {
             panic!("expected registration")
@@ -484,6 +489,7 @@ mod tests {
         assert_eq!(keep_screen_on, expected_keep_screen_on);
         assert_eq!(parent, expected_parent);
         assert_eq!(fullscreen, expected_fullscreen);
+        assert_eq!(backgrounded, expected_backgrounded);
         assert!(incarnation > 0);
         send(
             socket,
@@ -513,6 +519,7 @@ mod tests {
             keep_screen_on: false,
             parent: 0,
             fullscreen: false,
+            backgrounded: false,
         }
     }
 
@@ -523,9 +530,9 @@ mod tests {
         let listener = SeqPacketListener::bind(&path).unwrap();
         let server = thread::spawn(move || {
             let socket = hello(&listener);
-            register_state(&socket, 100, false, false, 0, false);
-            register_state(&socket, 100, false, true, 0, false); // No removal before it.
-            register_state(&socket, 100, false, false, 0, false);
+            register_state(&socket, 100, false, false, 0, false, false);
+            register_state(&socket, 100, false, true, 0, false, false); // No removal before it.
+            register_state(&socket, 100, false, false, 0, false, false);
         });
         let mut backend = Backend::new(path);
         let first = backend.register(task(1)).unwrap();
@@ -544,9 +551,9 @@ mod tests {
         let listener = SeqPacketListener::bind(&path).unwrap();
         let server = thread::spawn(move || {
             let socket = hello(&listener);
-            register_state(&socket, 100, false, false, 0, false);
-            register_state(&socket, 100, false, false, 7, false); // No removal before it.
-            register_state(&socket, 100, false, false, 0, false);
+            register_state(&socket, 100, false, false, 0, false, false);
+            register_state(&socket, 100, false, false, 7, false, false); // No removal before it.
+            register_state(&socket, 100, false, false, 0, false, false);
         });
         let mut backend = Backend::new(path);
         let first = backend.register(task(1)).unwrap();
@@ -565,9 +572,9 @@ mod tests {
         let listener = SeqPacketListener::bind(&path).unwrap();
         let server = thread::spawn(move || {
             let socket = hello(&listener);
-            register_state(&socket, 100, false, false, 0, false);
-            register_state(&socket, 100, false, false, 0, true); // No removal before it.
-            register_state(&socket, 100, false, false, 0, false);
+            register_state(&socket, 100, false, false, 0, false, false);
+            register_state(&socket, 100, false, false, 0, true, false); // No removal before it.
+            register_state(&socket, 100, false, false, 0, false, false);
         });
         let mut backend = Backend::new(path);
         let first = backend.register(task(1)).unwrap();
@@ -575,6 +582,27 @@ mod tests {
         game.fullscreen = true;
         assert_eq!(backend.register(game.clone()).unwrap(), first);
         assert_eq!(backend.register(game).unwrap(), first); // Unchanged: no I/O.
+        assert_eq!(backend.register(task(1)).unwrap(), first);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn leaving_for_the_background_republishes_the_same_window() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("control");
+        let listener = SeqPacketListener::bind(&path).unwrap();
+        let server = thread::spawn(move || {
+            let socket = hello(&listener);
+            register_state(&socket, 100, false, false, 0, false, false);
+            register_state(&socket, 100, false, false, 0, false, true); // No removal before it.
+            register_state(&socket, 100, false, false, 0, false, false);
+        });
+        let mut backend = Backend::new(path);
+        let first = backend.register(task(1)).unwrap();
+        let mut away = task(1);
+        away.backgrounded = true;
+        assert_eq!(backend.register(away.clone()).unwrap(), first);
+        assert_eq!(backend.register(away).unwrap(), first); // Unchanged: no I/O.
         assert_eq!(backend.register(task(1)).unwrap(), first);
         server.join().unwrap();
     }

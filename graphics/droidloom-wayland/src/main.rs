@@ -27,8 +27,8 @@ mod links;
 mod media;
 mod notifications;
 mod presentation;
-mod push;
 mod presentation_audit;
+mod push;
 mod readiness;
 mod resize;
 mod scroll;
@@ -369,6 +369,11 @@ struct TaskWindow {
     frame_rate: u32,
     unmap_requested: bool,
     closing: bool,
+}
+
+/// Whether a task's word about its background minimizes its window.
+fn minimizes(backgrounded: bool, hidden: bool, closing: bool) -> bool {
+    backgrounded && !hidden && !closing
 }
 
 impl TaskWindow {
@@ -2416,6 +2421,27 @@ impl App {
                 task.immersive = fullscreen;
                 task.update_fullscreen();
             }
+            EndpointAction::SetBackgrounded {
+                object,
+                backgrounded,
+            } => {
+                let task = self
+                    .tasks
+                    .get_mut(&object)
+                    .ok_or(PresenterError::UnknownTask(object))?;
+                // It draws no more, so its window would stay frozen on its
+                // last frame. Android brings it back with an activation. A
+                // hidden window keeps its place: there it is nobody's wish.
+                if minimizes(backgrounded, task.hidden, task.closing)
+                    && let Some(window) = task.window.as_ref()
+                {
+                    eprintln!(
+                        "Droidloom task {} ({}): went to the background, minimizing",
+                        object.0, task.package
+                    );
+                    window.set_minimized();
+                }
+            }
             EndpointAction::RequestActivation { object } => {
                 if self.focused != Some(object)
                     && let Some(task) = self
@@ -2517,7 +2543,8 @@ impl App {
                     .with_scene_presentation()
                     .with_task_density()
                     .with_task_parents()
-                    .with_task_fullscreen();
+                    .with_task_fullscreen()
+                    .with_task_backgrounded();
                 // Android offers the output's rates as display modes only
                 // when the compositor switches to the one it chooses.
                 let endpoint = if self
@@ -3306,22 +3333,25 @@ impl WindowHandler for App {
         let package = task.package.clone();
         let previous = task.resize.logical_size(task.logical_size);
         let mut bounds = configure.suggested_bounds;
-        let (requested_width, requested_height) =
-            match self.tasks.get_mut(&object).and_then(|task| task.title_bar.as_mut()) {
-                Some(bar) => {
-                    let content = bar.content(&configure);
-                    bounds = bounds.map(|bounds| bar.bounds(bounds));
-                    content
-                }
-                None => (
-                    configure.new_size.0.map(NonZeroU32::get),
-                    configure.new_size.1.map(NonZeroU32::get),
-                ),
-            };
+        let (requested_width, requested_height) = match self
+            .tasks
+            .get_mut(&object)
+            .and_then(|task| task.title_bar.as_mut())
+        {
+            Some(bar) => {
+                let content = bar.content(&configure);
+                bounds = bounds.map(|bounds| bar.bounds(bounds));
+                content
+            }
+            None => (
+                configure.new_size.0.map(NonZeroU32::get),
+                configure.new_size.1.map(NonZeroU32::get),
+            ),
+        };
         let size = previous.map_or_else(
             || {
-                let bounds = bounds
-                    .and_then(|(width, height)| LogicalSize::new(width, height).ok());
+                let bounds =
+                    bounds.and_then(|(width, height)| LogicalSize::new(width, height).ok());
                 self.window_policy.resolve_initial(
                     &package,
                     requested_width,
@@ -4515,11 +4545,7 @@ fn run() -> Result<(), PresenterError> {
             globals.bind(&qh, 1..=2, ()).ok(),
         )?,
         links: links::Links::start(socket_path.with_file_name("links.sock"))?,
-        widgets: widgets::Widgets::new(
-            socket_path.with_file_name("widgets.sock"),
-            &globals,
-            &qh,
-        )?,
+        widgets: widgets::Widgets::new(socket_path.with_file_name("widgets.sock"), &globals, &qh)?,
         keyboard_groups: Vec::new(),
         keyboard_group: 0,
         registry_state: RegistryState::new(&globals),
@@ -5212,6 +5238,14 @@ mod output_power_test;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_window_the_host_shows_is_minimized_with_its_task() {
+        assert!(super::minimizes(true, false, false));
+        assert!(!super::minimizes(false, false, false));
+        assert!(!super::minimizes(true, true, false));
+        assert!(!super::minimizes(true, false, true));
+    }
+
     use super::*;
 
     #[test]

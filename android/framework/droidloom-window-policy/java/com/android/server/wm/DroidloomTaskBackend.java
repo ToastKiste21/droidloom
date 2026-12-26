@@ -73,10 +73,49 @@ final class DroidloomTaskBackend {
     // Accessed only on mWorker. Background tasks retain their existing host window.
     private final IdentityHashMap<Task, Snapshot> mPublished = new IdentityHashMap<>();
     private final IdentityHashMap<Task, Snapshot> mInputPublished = new IdentityHashMap<>();
+    private final IdentityHashMap<Task, Background> mBackground = new IdentityHashMap<>();
     private long mEpoch;
     private Task mFocused;
     private final Runnable mReconcile = this::reconcile;
     private final Runnable mHealth = this::checkConnection;
+
+    /**
+     * Whether a task left the front by itself, as moveTaskToBack does, also on
+     * a back gesture at an app's first screen. Its window would stay up at the
+     * last frame, so the host minimizes it. Only a task the host showed can
+     * leave, and one the host hid, or that it has yet to show, never does.
+     */
+    static final class Background {
+        /** Android passes through home between two apps; what stays there this long is meant. */
+        static final long SETTLE_MS = 400;
+        private boolean mShown, mAway;
+        private long mSince = -1;
+
+        /**
+         * @param ready the task is visible and draws
+         * @param hostHidden the host hid the task itself
+         * @param left Android's home is in front of the whole task, awake and unlocked
+         * @return the time until this has to be asked again, or 0
+         */
+        long update(boolean ready, boolean hostHidden, boolean left, long now) {
+            if (ready || hostHidden) {
+                mShown = ready && !hostHidden;
+                mAway = false;
+            }
+            if (ready || hostHidden || !left || !mShown || mAway) {
+                mSince = -1;
+                return 0;
+            }
+            if (mSince < 0) mSince = now;
+            final long remaining = mSince + SETTLE_MS - now;
+            if (remaining > 0) return remaining;
+            mAway = true;
+            mSince = -1;
+            return 0;
+        }
+
+        boolean away() { return mAway; }
+    }
 
     private static final class Snapshot {
         final Task token;
@@ -84,10 +123,13 @@ final class DroidloomTaskBackend {
         final long incarnation;
         final String owner;
         final boolean ready, focused, hostFocused, keepScreenOn, fullscreen;
+        final boolean hostHidden, left;
+        // Set on mWorker before the publication.
+        boolean backgrounded;
         final Rect bounds;
         final IBinder inputToken;
         Snapshot(Task task, long incarnation, boolean hostFocused, boolean keepScreenOn,
-                Task createdOver, int lastParent, String lastOwner) {
+                boolean homeInFront, Task createdOver, int lastParent, String lastOwner) {
             token = task; id = task.mTaskId; user = task.mUserId;
             display = task.getDisplayId(); this.incarnation = incarnation;
             ActivityRecord top = task.getTopNonFinishingActivity();
@@ -124,6 +166,9 @@ final class DroidloomTaskBackend {
             // WindowState republishes the task when that request changes.
             WindowState main = top == null ? null : top.findMainWindow();
             fullscreen = main != null && !main.isRequestedVisible(WindowInsets.Type.statusBars());
+            hostHidden = task.isForceHidden();
+            left = homeInFront && !task.isVisibleRequested() && top != null && !top.isNoDisplay()
+                    && !widgetSetupTop && owner != null;
             // As on Android, a task that does not cover the one it opened over,
             // such as a dialog, leaves that task running: the host gets it as
             // the window's parent. Only when that task's app started it, so a
@@ -139,7 +184,7 @@ final class DroidloomTaskBackend {
         }
         long[] publish(boolean activate) {
             return DroidloomTaskNative.registerTask(id, incarnation, user, display, owner, activate,
-                    keepScreenOn, parent, fullscreen);
+                    keepScreenOn, parent, fullscreen, backgrounded);
         }
         boolean sameInput(Snapshot other) {
             return other != null && incarnation == other.incarnation && display == other.display
@@ -234,8 +279,16 @@ final class DroidloomTaskBackend {
         }
         Snapshot published = mPublished.get(task);
         return new Snapshot(task, incarnation, task == mHostFocused, mKeepScreenOn.containsKey(task),
+                homeInFront(),
                 mCreatedOver.get(task), published == null ? 0 : published.parent,
                 published == null ? null : published.owner);
+    }
+
+    /** The user is at Android's home: it is in front, awake and not locked. Under mGlobalLock. */
+    private boolean homeInFront() {
+        final Task front = mService.mRootWindowContainer.getTopDisplayFocusedRootTask();
+        return front != null && front.isActivityTypeHome() && !front.shouldSleepActivities()
+                && !mService.mKeyguardController.isKeyguardLocked(0 /* displayId */);
     }
 
     private ArrayList<Snapshot> snapshot() {
@@ -281,6 +334,16 @@ final class DroidloomTaskBackend {
             if (task.publishInput()) mInputPublished.put(task.token, task);
             else retry = true;
         }
+        long settle = 0;
+        mBackground.keySet().retainAll(live.keySet());
+        for (Snapshot task : tasks) {
+            final Background background =
+                    mBackground.computeIfAbsent(task.token, ignored -> new Background());
+            final long wait = background.update(task.ready, task.hostHidden, task.left,
+                    SystemClock.uptimeMillis());
+            if (wait > 0) settle = settle == 0 ? wait : Math.min(settle, wait);
+            task.backgrounded = background.away();
+        }
         Task focused = null;
         for (Snapshot task : tasks) if (task.focused && task.ready) focused = task.token;
         for (Map.Entry<Task, Snapshot> entry : new ArrayList<>(mPublished.entrySet())) {
@@ -303,7 +366,11 @@ final class DroidloomTaskBackend {
             else { retry = true; break; }
         }
         if (retry) mWorker.postDelayed(mReconcile, 1000);
-        else mFocused = focused;
+        else {
+            mFocused = focused;
+            // schedule() drops this one when anything happens before.
+            if (settle > 0) mWorker.postDelayed(mReconcile, settle);
+        }
     }
 
     private void checkConnection() {

@@ -169,6 +169,14 @@ pub enum EndpointAction {
         /// Whether the task asks to be shown fullscreen.
         fullscreen: bool,
     },
+    /// The task left the front by itself and draws no more: minimize its
+    /// window, unless it is hidden already.
+    SetBackgrounded {
+        /// Existing task object.
+        object: TaskObjectId,
+        /// Whether the task went to the background by itself.
+        backgrounded: bool,
+    },
     /// Android answered a host liveness probe.
     Pong {
         /// Cookie from the corresponding `Ping`.
@@ -357,6 +365,7 @@ pub struct DenialEndpoint {
     task_fullscreen: bool,
     task_keyboard_inset: bool,
     refresh_rates: bool,
+    task_backgrounded: bool,
     tasks: BTreeMap<TaskObjectId, TaskEndpoint>,
 }
 
@@ -386,6 +395,7 @@ impl DenialEndpoint {
             task_fullscreen: false,
             task_keyboard_inset: false,
             refresh_rates: false,
+            task_backgrounded: false,
             tasks: BTreeMap::new(),
         }
     }
@@ -597,6 +607,19 @@ impl DenialEndpoint {
                 }
                 self.task(object)?;
                 Ok(EndpointAction::SetFullscreen { object, fullscreen })
+            }
+            AndroidMessage::SetBackgrounded {
+                object,
+                backgrounded,
+            } => {
+                if !self.task_backgrounded {
+                    return Err(EndpointError::IncompatibleClient);
+                }
+                self.task(object)?;
+                Ok(EndpointAction::SetBackgrounded {
+                    object,
+                    backgrounded,
+                })
             }
             AndroidMessage::Pong { cookie } => Ok(EndpointAction::Pong { cookie }),
         }
@@ -923,6 +946,12 @@ impl DenialEndpoint {
         self
     }
 
+    /// Opt in when the host minimizes a task that leaves for the background.
+    pub fn with_task_backgrounded(mut self) -> Self {
+        self.task_backgrounded = true;
+        self
+    }
+
     /// Opt in when the host shows a task fullscreen when its window asks.
     pub fn with_task_fullscreen(mut self) -> Self {
         self.task_fullscreen = true;
@@ -1190,10 +1219,13 @@ impl DenialEndpoint {
         self.task_fullscreen &= capabilities & capability::TASK_FULLSCREEN != 0;
         self.task_keyboard_inset &= capabilities & capability::TASK_KEYBOARD_INSET != 0;
         self.refresh_rates &= capabilities & capability::REFRESH_RATES != 0;
+        self.task_backgrounded &= capabilities & capability::TASK_BACKGROUNDED != 0;
         self.socket.send_denial(&DenialMessage::ServerHello {
             major: PROTOCOL_MAJOR,
-            minor: if self.refresh_rates {
+            minor: if self.task_backgrounded {
                 PROTOCOL_MINOR
+            } else if self.refresh_rates {
+                15
             } else if self.task_keyboard_inset {
                 14
             } else if self.task_fullscreen {
@@ -1261,6 +1293,11 @@ impl DenialEndpoint {
                 }
                 | if self.refresh_rates {
                     capability::REFRESH_RATES
+                } else {
+                    0
+                }
+                | if self.task_backgrounded {
+                    capability::TASK_BACKGROUNDED
                 } else {
                     0
                 }
@@ -2181,7 +2218,7 @@ mod tests {
                 };
                 let supported = host && client;
                 assert_eq!(capabilities & capability::REFRESH_RATES != 0, supported);
-                assert_eq!(minor, if supported { PROTOCOL_MINOR } else { 6 });
+                assert_eq!(minor, if supported { 15 } else { 6 });
                 let object = TaskObjectId(1);
                 android
                     .send_android(
@@ -2349,6 +2386,81 @@ mod tests {
                             endpoint.receive_action().unwrap(),
                             EndpointAction::SetFullscreen { object: actual, fullscreen: wanted }
                                 if actual == object && wanted == fullscreen
+                        ));
+                    } else {
+                        assert!(matches!(
+                            endpoint.receive_action(),
+                            Err(EndpointError::IncompatibleClient)
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn backgrounded_flows_only_when_negotiated() {
+        for host in [false, true] {
+            for client in [false, true] {
+                let (android, mut endpoint) = pair();
+                if host {
+                    endpoint = endpoint.with_task_backgrounded();
+                }
+                android
+                    .send_android(
+                        &AndroidMessage::ClientHello {
+                            min_major: 1,
+                            max_major: 1,
+                            capabilities: capability::REQUIRED_V1
+                                | if client {
+                                    capability::TASK_BACKGROUNDED
+                                } else {
+                                    0
+                                },
+                        },
+                        &[],
+                    )
+                    .unwrap();
+                endpoint.receive_action().unwrap();
+                let DenialMessage::ServerHello {
+                    minor,
+                    capabilities,
+                    ..
+                } = android.receive_denial().unwrap().message
+                else {
+                    panic!("hello");
+                };
+                let supported = host && client;
+                assert_eq!(capabilities & capability::TASK_BACKGROUNDED != 0, supported);
+                assert_eq!(minor, if supported { PROTOCOL_MINOR } else { 6 });
+                let object = TaskObjectId(1);
+                android
+                    .send_android(
+                        &AndroidMessage::CreateTask {
+                            object,
+                            display: AndroidDisplayId(1),
+                            package: "org.example.app".into(),
+                        },
+                        &[],
+                    )
+                    .unwrap();
+                endpoint.receive_action().unwrap();
+                for backgrounded in [true, false] {
+                    android
+                        .send_android(
+                            &AndroidMessage::SetBackgrounded {
+                                object,
+                                backgrounded,
+                            },
+                            &[],
+                        )
+                        .unwrap();
+                    if supported {
+                        assert!(matches!(
+                            endpoint.receive_action().unwrap(),
+                            EndpointAction::SetBackgrounded { object: actual, backgrounded: wanted }
+                                if actual == object && wanted == backgrounded
                         ));
                     } else {
                         assert!(matches!(

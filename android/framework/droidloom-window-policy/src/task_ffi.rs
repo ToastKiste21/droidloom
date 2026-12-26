@@ -1,13 +1,13 @@
 //! Narrow C ABI for the JNI adapter. Framework strings are copied before I/O.
 
-use crate::tasks::{Backend, Binding, CommandBinding, CommandStream, Task, CONTROL_SOCKET};
+use crate::tasks::{Backend, Binding, CONTROL_SOCKET, CommandBinding, CommandStream, Task};
 use std::sync::{Mutex, OnceLock};
 
 static BACKEND: OnceLock<Mutex<Backend>> = OnceLock::new();
 static COMMANDS: OnceLock<Mutex<CommandStream>> = OnceLock::new();
 
 #[unsafe(no_mangle)]
-pub static DROIDLOOM_TASK_BACKEND_ABI: [u8; 29] = *b"DROIDLOOM_TASK_BACKEND_ABI=5;";
+pub static DROIDLOOM_TASK_BACKEND_ABI: [u8; 29] = *b"DROIDLOOM_TASK_BACKEND_ABI=6;";
 
 fn with_backend<T>(f: impl FnOnce(&mut Backend) -> T) -> T {
     let mut backend = BACKEND
@@ -19,7 +19,7 @@ fn with_backend<T>(f: impl FnOnce(&mut Backend) -> T) -> T {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn droidloom_task_version() -> i32 {
-    5
+    6
 }
 
 fn with_commands<T>(f: impl FnOnce(&mut CommandStream) -> T) -> T {
@@ -37,22 +37,25 @@ pub unsafe extern "C" fn droidloom_task_next_command(out: *mut CommandBinding) -
     if out.is_null() {
         return false;
     }
-    with_commands(|stream| loop {
-        let (serial, command) = match stream.next() {
-            Ok(command) => command,
-            Err(error) => {
-                eprintln!("Droidloom task command stream: {error}");
+    with_commands(|stream| {
+        loop {
+            let (serial, command) = match stream.next() {
+                Ok(command) => command,
+                Err(error) => {
+                    eprintln!("Droidloom task command stream: {error}");
+                    return false;
+                }
+            };
+            if let Some(binding) = with_backend(|backend| backend.resolve_command(serial, command))
+            {
+                // SAFETY: JNI supplies a live, writable, aligned stack CommandBinding.
+                unsafe { out.write(binding) };
+                return true;
+            }
+            // A stale object must not block newer commands; consume it without effects.
+            if stream.acknowledge(serial).is_err() {
                 return false;
             }
-        };
-        if let Some(binding) = with_backend(|backend| backend.resolve_command(serial, command)) {
-            // SAFETY: JNI supplies a live, writable, aligned stack CommandBinding.
-            unsafe { out.write(binding) };
-            return true;
-        }
-        // A stale object must not block newer commands; consume it without effects.
-        if stream.acknowledge(serial).is_err() {
-            return false;
         }
     })
 }
@@ -91,6 +94,7 @@ pub unsafe extern "C" fn droidloom_task_register(
     keep_screen_on: bool,
     parent: i32,
     fullscreen: bool,
+    backgrounded: bool,
 ) -> bool {
     if id <= 0
         || parent < 0
@@ -129,6 +133,7 @@ pub unsafe extern "C" fn droidloom_task_register(
         keep_screen_on,
         parent,
         fullscreen,
+        backgrounded,
     };
     with_backend(|b| {
         match if activate {

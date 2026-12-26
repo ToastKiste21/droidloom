@@ -68,7 +68,7 @@ coalesces obsolete sizes/focus transitions and retains commands until acknowledg
 Close supersedes its window's pending work; reconnects retry unacknowledged
 commands against their original object identity. Idle subscriptions sleep until
 an event. Host-originated focus changes do not echo activation requests back to
-the compositor. Paired task-backend ABI 5 metadata rejects old/new mixtures.
+the compositor. Paired task-backend ABI 6 metadata rejects old/new mixtures.
 
 Keep screen on follows Android: a shown window with `FLAG_KEEP_SCREEN_ON` keeps
 the screen on, here per task. Surface placement of the default display reports
@@ -103,6 +103,16 @@ phone where Denial runs its phone layout, or anywhere in the `mobile` session
 mode. On a desktop the app stays in its window, floating or maximized, as in
 Android's own desktop mode: the user makes the window fullscreen with the
 compositor.
+
+An app can leave the front by itself: `moveTaskToBack`, which is also what a
+back gesture does at the first screen of most apps. The task then draws no more,
+and its window would stay at the last frame. Once Android's home has been in
+front of a task the host showed for 400 ms, awake and unlocked, system_server
+publishes it as backgrounded (task-control 3.7), Composer sends
+`SetBackgrounded` (protocol 1.16, capability `TASK_BACKGROUNDED`), and the
+presenter minimizes the window with `xdg_toplevel.set_minimized`. A window the
+host hides already is left alone. Restoring it brings the task to the front as
+after any minimize.
 
 Task destruction has two phases: request host window destruction once, retaining
 the binding to route the displayed frame's final buffer release; then remove the

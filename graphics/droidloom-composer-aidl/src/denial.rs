@@ -116,6 +116,7 @@ pub struct DenialPresentationSink {
     keep_screen_on: bool,
     task_parents: bool,
     task_fullscreen: bool,
+    task_backgrounded: bool,
     refresh_rates: bool,
 }
 
@@ -132,6 +133,7 @@ impl DenialPresentationSink {
             keep_screen_on: false,
             task_parents: false,
             task_fullscreen: false,
+            task_backgrounded: false,
             refresh_rates: false,
         }
     }
@@ -235,6 +237,43 @@ impl DenialPresentationSink {
         Ok(())
     }
 
+    /// Record whether this host minimizes a task that leaves for the background.
+    #[must_use]
+    pub fn with_task_backgrounded(mut self, enabled: bool) -> Self {
+        self.task_backgrounded = enabled;
+        self
+    }
+
+    /// Tell the host whether the task left the front by itself, as
+    /// `moveTaskToBack` does. Only changes are sent.
+    ///
+    /// # Errors
+    /// Returns unknown-display or transport errors; older hosts remain usable.
+    pub fn set_backgrounded(
+        &self,
+        display: DisplayId,
+        backgrounded: bool,
+    ) -> Result<(), DenialSinkError> {
+        if !self.task_backgrounded {
+            return Ok(());
+        }
+        let mut tasks = self.lock_tasks()?;
+        let channel = tasks
+            .get_mut(&display)
+            .ok_or(DenialSinkError::UnknownDisplay(display))?;
+        if channel.backgrounded != backgrounded {
+            self.socket.send_android(
+                &AndroidMessage::SetBackgrounded {
+                    object: channel.binding.object(),
+                    backgrounded,
+                },
+                &[],
+            )?;
+            channel.backgrounded = backgrounded;
+        }
+        Ok(())
+    }
+
     /// Tell the host which task this one opened over and leaves running.
     /// Only changes are sent.
     ///
@@ -270,7 +309,11 @@ impl DenialPresentationSink {
     ///
     /// # Errors
     /// Returns unknown-display or transport errors; older hosts remain usable.
-    pub fn set_keep_screen_on(&self, display: DisplayId, keep: bool) -> Result<(), DenialSinkError> {
+    pub fn set_keep_screen_on(
+        &self,
+        display: DisplayId,
+        keep: bool,
+    ) -> Result<(), DenialSinkError> {
         if !self.keep_screen_on {
             return Ok(());
         }
@@ -366,6 +409,7 @@ impl DenialPresentationSink {
                 keep_screen_on: false,
                 parent: None,
                 fullscreen: false,
+                backgrounded: false,
                 frame_rate: 0,
                 surfaceflinger_present_fence: None,
                 headless_completion: None,
@@ -1167,6 +1211,8 @@ struct TaskChannel {
     parent: Option<TaskObjectId>,
     /// Last fullscreen request sent to the host for this task.
     fullscreen: bool,
+    /// Whether the host was told that the task left for the background.
+    backgrounded: bool,
     /// Last frame rate sent to the host for this task (mHz, zero for none).
     frame_rate: u32,
     /// SurfaceFlinger's GPU completion fence awaiting Composer3 present reply.
