@@ -33,7 +33,8 @@ pub struct Description {
     pub html: Option<String>,
     #[serde(default)]
     pub blobs: Vec<Blob>,
-    /// The Android app marked the content as confidential, such as a password.
+    /// The app it was copied in, on either side, marked the content as
+    /// confidential, such as a password. An older Android ignores the field.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sensitive: bool,
 }

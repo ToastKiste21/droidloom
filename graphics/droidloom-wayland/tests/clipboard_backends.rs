@@ -133,6 +133,7 @@ macro_rules! manager {
                             .unwrap();
                         device.data_offer(&offer);
                         offer.offer("text/plain;charset=utf-8".into());
+                        offer.offer("x-kde-passwordManagerHint".into());
                         device.selection(Some(&offer));
                     }
                     $create { id } => {
@@ -347,6 +348,7 @@ fn run(kind: &str) {
         app.clipboard.notify_ready(&ready);
         app.clipboard.pump(&qh);
         if !published && app.clipboard.test_text() == Some("desktop fixture") {
+            assert!(app.clipboard.test_sensitive(), "the password hint got lost");
             app.clipboard.test_publish("android fixture");
             published = true;
         }

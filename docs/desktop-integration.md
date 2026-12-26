@@ -37,7 +37,10 @@ Primary selection is separate.
 A clip an Android app marks as sensitive (`ClipDescription.EXTRA_IS_SENSITIVE`,
 as password managers do) is offered with the extra type
 `x-kde-passwordManagerHint`, whose content is `secret`. Clipboard histories that
-know it, such as Klipper, do not keep such a clip. Pasting works as usual.
+know it, such as Klipper, do not keep such a clip. Pasting works as usual. In the
+other direction that type, `application/x-password` or
+`org.freedesktop.portal.secret` on a desktop clip tells SystemUI that it is
+sensitive.
 
 ## Notifications
 

@@ -31,6 +31,20 @@ const URI: &str = "text/uri-list";
 const GNOME: &str = "x-special/gnome-copied-files";
 /// Clipboard histories leave out an offer whose value for it is "secret".
 const PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
+/// Whether the offer says its content is confidential, by one of the types
+/// Denial's clipboard history goes by.
+fn confidential(mimes: &[String]) -> bool {
+    mimes.iter().any(|mime| {
+        let base = mime.split(';').next().unwrap_or(mime).trim();
+        [
+            PASSWORD_HINT,
+            "application/x-password",
+            "org.freedesktop.portal.secret",
+        ]
+        .iter()
+        .any(|hint| base.eq_ignore_ascii_case(hint))
+    })
+}
 #[derive(Clone)]
 enum Outbound {
     Clip(Arc<Clip>),
@@ -114,6 +128,12 @@ impl Clipboard {
         self.current
             .as_ref()
             .and_then(|c| c.description.text.as_deref())
+    }
+    #[cfg(test)]
+    pub fn test_sensitive(&self) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|c| c.description.sensitive)
     }
     #[cfg(test)]
     pub fn test_publish(&mut self, text: &str) {
@@ -256,6 +276,7 @@ impl Clipboard {
         let desc = Description {
             id: self.id(),
             base: self.revision,
+            sensitive: confidential(&mimes),
             ..Default::default()
         };
         let Some(offer) = offer else {
@@ -901,6 +922,19 @@ mod tests {
         assert!(!mimes(&clip).contains(&PASSWORD_HINT.to_owned()));
         assert_eq!(read(&clip, PASSWORD_HINT), None);
         assert_eq!(read(&clip, TEXT).as_deref(), Some("hunter2"));
+    }
+    #[test]
+    fn a_password_type_makes_a_desktop_clip_sensitive() {
+        let offered = |mime: &str| confidential(&[TEXT.into(), mime.into()]);
+        for mime in [
+            PASSWORD_HINT,
+            "X-KDE-PASSWORDMANAGERHINT",
+            "application/x-password;charset=utf-8",
+            "org.freedesktop.portal.secret",
+        ] {
+            assert!(offered(mime), "{mime}");
+        }
+        assert!(!offered("text/html") && !offered("application/x-password-list"));
     }
     #[test]
     fn replacing_queued_clipboard_work_keeps_only_latest() {
