@@ -136,13 +136,15 @@ struct Levels {
     written: Option<u32>,
     /// The code before the first window asked, while windows ask.
     before_window: Option<u32>,
-    /// The code Android heard last.
+    /// The code seen or written last.
     told: Option<u32>,
+    /// The code Android's setting has: told by the broker or set by Android.
+    setting: Option<u32>,
 }
 
 impl Levels {
-    /// The backlight reads `raw`: Android hears it unless it came from
-    /// Android. A change by anyone else is the user's, and stays.
+    /// The backlight reads `raw`: whether anyone but Android changed it. Such
+    /// a change is the user's, and stays.
     fn observed(&mut self, raw: u32) -> bool {
         if Some(raw) == self.written || Some(raw) == self.told {
             return false;
@@ -159,8 +161,17 @@ impl Levels {
             self.before_window.get_or_insert(current);
         } else {
             self.before_window = None;
+            self.setting = Some(raw);
         }
         self.wrote(current, raw)
+    }
+
+    /// The host's own level, not a window's, while Android's setting has
+    /// another.
+    fn unheard(&self) -> Option<u32> {
+        self.before_window
+            .or(self.told)
+            .filter(|level| Some(*level) != self.setting)
     }
 
     /// The code to go back to when no window asks any more.
@@ -191,9 +202,12 @@ fn send(socket: &SeqPacket, message: &Message) -> io::Result<()> {
 struct Pending(Option<(u32, Instant)>);
 
 impl Pending {
-    /// A new level: the one before it is of no interest any more.
-    fn changed(&mut self, raw: u32, due: Instant) {
-        self.0 = Some((raw, due));
+    /// What Android has yet to hear now, if anything. Another level than before
+    /// has to settle anew.
+    fn update(&mut self, level: Option<u32>, due: Instant) {
+        if self.0.map(|(raw, _)| raw) != level {
+            self.0 = level.map(|raw| (raw, due));
+        }
     }
 
     /// The level to tell now, if it is time.
@@ -257,27 +271,31 @@ fn follow(
     loop {
         rearm();
         let now = Instant::now();
-        if let Some(raw) = backlight.raw() {
+        let due = {
+            let mut levels = levels.lock().unwrap_or_else(PoisonError::into_inner);
             // Seen at once, told later: a window that lets go meanwhile must
             // not take the user's change back.
-            let mut levels = levels.lock().unwrap_or_else(PoisonError::into_inner);
-            // Android starts from the host's level, without a wait.
-            let first = levels.told.is_none();
-            if levels.observed(raw) {
-                pending.changed(raw, if first { now } else { now + SETTLED });
+            if let Some(raw) = backlight.raw() {
+                levels.observed(raw);
             }
-        }
-        if let Some(raw) = pending.due(now) {
-            let told = levels.lock().unwrap_or_else(PoisonError::into_inner).told;
-            // Android asked for another level while this one settled.
-            if told == Some(raw) {
-                send(
-                    socket,
-                    &Message::BrightnessState {
-                        level: backlight.level_of(raw),
-                    },
-                )?;
+            // Android starts from the host's level, without a wait. A setting
+            // Android changed meanwhile replaces a level that settles; a
+            // window's level does not.
+            let first = levels.setting.is_none();
+            pending.update(levels.unheard(), if first { now } else { now + SETTLED });
+            let due = pending.due(now);
+            if due.is_some() {
+                levels.setting = due;
             }
+            due
+        };
+        if let Some(raw) = due {
+            send(
+                socket,
+                &Message::BrightnessState {
+                    level: backlight.level_of(raw),
+                },
+            )?;
         }
         let mut fds = [
             wake,
@@ -556,6 +574,36 @@ mod tests {
     }
 
     #[test]
+    fn a_window_that_asks_while_a_level_settles_does_not_replace_it() {
+        let told = heard("window", |write, levels| {
+            write(300);
+            std::thread::sleep(Duration::from_millis(50));
+            let raw = levels.lock().unwrap().set(300, 900, true).unwrap();
+            write(raw);
+            std::thread::sleep(SETTLED + Duration::from_millis(100));
+            let raw = levels.lock().unwrap().release(900).unwrap();
+            assert_eq!(raw, 300);
+            write(raw);
+        });
+        assert_eq!(told, [0.1, 0.3]);
+    }
+
+    #[test]
+    fn a_level_only_the_window_saw_is_told() {
+        // The window asks before the broker read the host's new level.
+        let mut levels = Levels::default();
+        assert!(levels.observed(100));
+        levels.setting = levels.unheard();
+        assert_eq!(levels.set(300, 900, true), Some(900));
+        assert!(!levels.observed(900));
+        assert_eq!(levels.unheard(), Some(300));
+        assert_eq!(levels.release(900), Some(300));
+        assert_eq!(levels.unheard(), Some(300));
+        levels.setting = Some(300);
+        assert_eq!(levels.unheard(), None);
+    }
+
+    #[test]
     fn a_window_that_lets_go_while_a_level_settles_leaves_it() {
         let told = heard("release", |write, levels| {
             let raw = levels.lock().unwrap().set(100, 900, true).unwrap();
@@ -573,7 +621,9 @@ mod tests {
         let now = Instant::now();
         let mut pending = Pending::default();
         assert_eq!(pending.timeout(now), -1);
-        pending.changed(5, now + SETTLED);
+        pending.update(Some(5), now + SETTLED);
+        // The same level goes on settling.
+        pending.update(Some(5), now + SETTLED * 2);
         assert_eq!(pending.timeout(now), 300);
         assert_eq!(pending.due(now), None);
         assert_eq!(pending.timeout(now + Duration::from_micros(299_500)), 1);
