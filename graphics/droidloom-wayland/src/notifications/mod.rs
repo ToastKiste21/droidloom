@@ -467,6 +467,9 @@ impl Desktop<'_> {
             // It can hold a code, as any notification an app wants kept off
             // the lock screen.
             ("x-denial-visibility", Value::from("secret")),
+            // Without a group of its own it is one of the app's, and the
+            // desktop takes that one's banner down for it: a ringing call's.
+            ("x-denial-group", Value::from("toast")),
         ]);
         if let Some(entry) = desktop_entry(toast.user, &toast.component) {
             hints.insert("desktop-entry", Value::from(entry));

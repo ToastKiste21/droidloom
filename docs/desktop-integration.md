@@ -74,8 +74,9 @@ desktop decides what its lock screen shows and may always show less.
 A text toast (`Toast.makeText`) is a notification with the category
 `x-denial.toast`: the text is the summary, `transient` and `suppress-sound` are
 true, `x-denial-visibility` is `secret`, and it expires after 2 or 3.5 seconds,
-as on Android. The next one takes its place. While the host is locked Android
-shows none. Toasts are kept in no state file and no log.
+as on Android. The next one takes its place. Its `x-denial-group` is `toast`, so
+it does not take down the banner of a call or message of the same app. While the
+host is locked Android shows none. Toasts are kept in no state file and no log.
 
 ## Suspend
 

@@ -337,6 +337,7 @@ fn dbus_and_android_socket_lifecycle() {
                     let hint = |name| <&str>::try_from(hints.get(name).unwrap()).unwrap();
                     assert_eq!(hint("category"), "x-denial.toast");
                     assert_eq!(hint("x-denial-visibility"), "secret");
+                    assert_eq!(hint("x-denial-group"), "toast");
                     assert!(hint("desktop-entry").starts_with("droidloom-"));
                     for name in ["transient", "suppress-sound"] {
                         assert!(bool::try_from(hints.get(name).unwrap()).unwrap());
