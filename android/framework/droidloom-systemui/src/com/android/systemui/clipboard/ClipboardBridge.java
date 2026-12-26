@@ -244,7 +244,10 @@ public final class ClipboardBridge implements AutoCloseable {
                 ArrayList<String> mimes=new ArrayList<>();if(text!=null)mimes.add("text/plain");if(html!=null)mimes.add("text/html");
                 for(int i=0;i<blobs.length();i++){String mime=blobs.getJSONObject(i).getString("mime");if(!mimes.contains(mime))mimes.add(mime);}
                 ClipDescription description=new ClipDescription("Desktop clipboard",mimes.toArray(new String[0]));
-                PersistableBundle extras=new PersistableBundle();extras.putString(ORIGIN,id);description.setExtras(extras);
+                PersistableBundle extras=new PersistableBundle();extras.putString(ORIGIN,id);
+                // Keyboards and previews that keep or show clips leave such a one out.
+                if(data.description.optBoolean("sensitive"))extras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE,true);
+                description.setExtras(extras);
                 Uri first=blobs.length()>0?ClipboardProvider.uri(id,0):null;
                 ClipData.Item item=new ClipData.Item(text,html,null,first);
                 ClipData clip=new ClipData(description,item);
