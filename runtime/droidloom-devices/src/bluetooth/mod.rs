@@ -785,6 +785,8 @@ fn attempt(
                     eprintln!("droidloom-devices: a Bluetooth device did not connect: {error}");
                 }
                 said = true;
+                // Whoever connects it before the next try owns it.
+                lock(&links.ours).remove(&device.path);
                 continue;
             }
             let deadline = Instant::now() + RESOLVE;
